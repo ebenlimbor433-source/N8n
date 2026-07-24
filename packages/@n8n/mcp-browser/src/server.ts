@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { NodeStreamableHTTPServerTransport } from "@modelcontextprotocol/node";
+import { McpServer } from "@modelcontextprotocol/server";
+import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 
 import type { BrowserConnection } from './connection';
+import { asMcpSchema } from './mcp-schema';
 import { parseServerOptions } from './server-config';
 import { createBrowserTools } from './tools/index';
 import type { Config, ToolDefinition } from './types';
@@ -19,8 +20,8 @@ function registerTools(server: McpServer, tools: ToolDefinition[]) {
 			tool.name,
 			{
 				description: tool.description,
-				inputSchema: tool.inputSchema,
-				outputSchema: tool.outputSchema,
+				inputSchema: asMcpSchema(tool.inputSchema),
+				outputSchema: tool.outputSchema && asMcpSchema(tool.outputSchema),
 			},
 			async (args) => {
 				const result = await tool.execute(args as Record<string, unknown>, { dir: '' });
@@ -84,7 +85,7 @@ export async function startHttpTransport(opts: {
 	activeConnections: Set<BrowserConnection>;
 }> {
 	const { config, host, port, authToken } = opts;
-	const sessions = new Map<string, StreamableHTTPServerTransport>();
+	const sessions = new Map<string, NodeStreamableHTTPServerTransport>();
 	const activeConnections = new Set<BrowserConnection>();
 	const allowedHosts = buildAllowedHosts(host, port);
 
@@ -123,7 +124,7 @@ export async function startHttpTransport(opts: {
 		// and our policy is "no browser origin is ever acceptable" — the manual
 		// guard above handles that. DNS-rebinding protection on the Host header
 		// still adds value when bound to loopback, so keep it enabled there.
-		const transport = new StreamableHTTPServerTransport({
+		const transport = new NodeStreamableHTTPServerTransport({
 			sessionIdGenerator: () => randomUUID(),
 			enableDnsRebindingProtection: allowedHosts !== undefined,
 			allowedHosts,

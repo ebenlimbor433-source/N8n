@@ -1,4 +1,4 @@
-import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
+import type { JSONRPCMessage } from "@modelcontextprotocol/server";
 
 export interface McpToolCallInfo {
 	toolName: string;
@@ -8,7 +8,7 @@ export interface McpToolCallInfo {
 
 export interface McpToolResult {
 	[key: string]: unknown;
-	content: Array<{ type: string; text: string }>;
+	content: Array<{ type: 'text'; text: string }>;
 	isError?: boolean;
 }
 

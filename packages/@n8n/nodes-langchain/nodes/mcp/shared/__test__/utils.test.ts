@@ -1,6 +1,4 @@
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { Client, SSEClientTransport, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { proxyFetch } from '@n8n/ai-utilities';
 import { createResultError, createResultOk } from '@n8n/utils/result';
 import type { IExecuteFunctions, INode, NodeEgressFilter } from 'n8n-workflow';
@@ -17,9 +15,23 @@ import {
 	tryRefreshOAuth2Token,
 } from '../utils';
 
-vi.mock('@modelcontextprotocol/sdk/client/index.js');
-vi.mock('@modelcontextprotocol/sdk/client/streamableHttp.js');
-vi.mock('@modelcontextprotocol/sdk/client/sse.js');
+// v1 automocked the client/index.js, streamableHttp.js and sse.js subpaths; in v2 they
+// live in one package, so automock Client and the transports by hand and keep the rest
+// of the module real.
+vi.mock('@modelcontextprotocol/client', async (importOriginal) => {
+	const actual = await importOriginal<typeof import('@modelcontextprotocol/client')>();
+	const MockClient = vi.fn();
+	MockClient.prototype.connect = vi.fn();
+	MockClient.prototype.close = vi.fn();
+	MockClient.prototype.callTool = vi.fn();
+	MockClient.prototype.listTools = vi.fn();
+	return {
+		...actual,
+		Client: MockClient,
+		SSEClientTransport: vi.fn(),
+		StreamableHTTPClientTransport: vi.fn(),
+	};
+});
 vi.mock('@n8n/ai-utilities', async () => {
 	const actual = await vi.importActual('@n8n/ai-utilities');
 	return {

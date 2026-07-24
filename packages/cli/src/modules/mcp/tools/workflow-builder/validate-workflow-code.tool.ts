@@ -8,7 +8,7 @@ import {
 	type INode,
 	type INodeConnections,
 } from 'n8n-workflow';
-import z from 'zod';
+import { z } from 'zod/v4';
 
 import type { NodeTypes } from '@/node-types';
 import type { Telemetry } from '@/telemetry';

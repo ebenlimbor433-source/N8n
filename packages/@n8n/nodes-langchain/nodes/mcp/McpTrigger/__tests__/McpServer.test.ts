@@ -571,7 +571,7 @@ describe('McpServer', () => {
 
 		type CallToolHandler = (
 			request: { params: { name: string; arguments: Record<string, unknown> } },
-			extra: { sessionId?: string; requestId?: string },
+			extra: { sessionId?: string; mcpReq?: { id?: string } },
 		) => Promise<{ isError?: boolean; content: Array<{ text: string }>; [k: string]: unknown }>;
 
 		// Capture the CallTool handler that setupHandlers registers on the server.
@@ -651,7 +651,7 @@ describe('McpServer', () => {
 			const handler = getCallToolHandler();
 			const result = await handler(
 				{ params: { name: 'get_weather', arguments: {} } },
-				{ sessionId, requestId },
+				{ sessionId, mcpReq: { id: requestId } },
 			);
 
 			expect(result.isError).toBe(true);
@@ -667,7 +667,7 @@ describe('McpServer', () => {
 			const handler = getCallToolHandler();
 			const result = await handler(
 				{ params: { name: 'get_weather', arguments: { city: 'X' } } },
-				{ sessionId, requestId },
+				{ sessionId, mcpReq: { id: requestId } },
 			);
 
 			expect(tool.invoke).toHaveBeenCalledWith({ city: 'X' });
@@ -682,7 +682,7 @@ describe('McpServer', () => {
 			const handler = getCallToolHandler();
 			const result = await handler(
 				{ params: { name: 'get_weather', arguments: {} } },
-				{ sessionId, requestId },
+				{ sessionId, mcpReq: { id: requestId } },
 			);
 
 			expect(tool.invoke).toHaveBeenCalled();
@@ -710,7 +710,7 @@ describe('McpServer', () => {
 			const handler = getCallToolHandler(server);
 			const result = await handler(
 				{ params: { name: 'get_weather', arguments: {} } },
-				{ sessionId, requestId },
+				{ sessionId, mcpReq: { id: requestId } },
 			);
 
 			expect(server.elicitInput).not.toHaveBeenCalled();
@@ -739,7 +739,7 @@ describe('McpServer', () => {
 			const handler = getCallToolHandler(server);
 			const result = await handler(
 				{ params: { name: 'get_weather', arguments: {} } },
-				{ sessionId, requestId },
+				{ sessionId, mcpReq: { id: requestId } },
 			);
 
 			expect(server.elicitInput).toHaveBeenCalledTimes(1);
@@ -782,7 +782,7 @@ describe('McpServer', () => {
 			const handler = getCallToolHandler(server);
 			const result = await handler(
 				{ params: { name: 'get_weather', arguments: {} } },
-				{ sessionId, requestId },
+				{ sessionId, mcpReq: { id: requestId } },
 			);
 
 			expect(server.elicitInput).toHaveBeenCalledTimes(2);
@@ -811,7 +811,7 @@ describe('McpServer', () => {
 			const handler = getCallToolHandler(server);
 			const result = await handler(
 				{ params: { name: 'get_weather', arguments: {} } },
-				{ sessionId, requestId },
+				{ sessionId, mcpReq: { id: requestId } },
 			);
 
 			expect(result.isError).toBe(true);
@@ -839,7 +839,7 @@ describe('McpServer', () => {
 			const handler = getCallToolHandler(server);
 			const result = await handler(
 				{ params: { name: 'get_weather', arguments: {} } },
-				{ sessionId, requestId },
+				{ sessionId, mcpReq: { id: requestId } },
 			);
 
 			expect(server.elicitInput).toHaveBeenCalled();
@@ -874,7 +874,7 @@ describe('McpServer', () => {
 			const handler = getCallToolHandler(server);
 			const result = await handler(
 				{ params: { name: 'get_weather', arguments: {} } },
-				{ sessionId, requestId },
+				{ sessionId, mcpReq: { id: requestId } },
 			);
 
 			// Can't fully drive connection via elicitation, so use the text path.

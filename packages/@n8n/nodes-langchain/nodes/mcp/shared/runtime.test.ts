@@ -1,4 +1,4 @@
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { Client } from "@modelcontextprotocol/client";
 import { Container } from '@n8n/di';
 import { mock } from 'vitest-mock-extended';
 import { StructuredToolkit } from 'n8n-core';
@@ -18,9 +18,23 @@ import type { McpTool } from './types';
 import * as utils from './utils';
 import { buildMcpToolName } from '../McpClientTool/utils';
 
-vi.mock('@modelcontextprotocol/sdk/client/sse.js');
-vi.mock('@modelcontextprotocol/sdk/client/streamableHttp.js');
-vi.mock('@modelcontextprotocol/sdk/client/index.js');
+// v1 automocked the client/index.js, streamableHttp.js and sse.js subpaths; in v2 they
+// live in one package, so automock Client and the transports by hand and keep the rest
+// of the module real.
+vi.mock('@modelcontextprotocol/client', async (importOriginal) => {
+	const actual = await importOriginal<typeof import('@modelcontextprotocol/client')>();
+	const MockClient = vi.fn();
+	MockClient.prototype.connect = vi.fn();
+	MockClient.prototype.close = vi.fn();
+	MockClient.prototype.callTool = vi.fn();
+	MockClient.prototype.listTools = vi.fn();
+	return {
+		...actual,
+		Client: MockClient,
+		SSEClientTransport: vi.fn(),
+		StreamableHTTPClientTransport: vi.fn(),
+	};
+});
 vi.mock('@n8n/ai-utilities', async () => {
 	const actual = await vi.importActual('@n8n/ai-utilities');
 	return {
@@ -264,7 +278,6 @@ describe('runtime', () => {
 
 			expect(callTool).toHaveBeenCalledWith(
 				{ name: 'search', arguments: { query: 'hello' } },
-				expect.anything(),
 				expect.objectContaining({ timeout: baseConfig.timeout }),
 			);
 		});
@@ -300,7 +313,6 @@ describe('runtime', () => {
 			expect(callTool).toHaveBeenCalledWith(
 				{ name: 'search', arguments: { query: 'hello', extra: 'kept' } },
 				expect.anything(),
-				expect.anything(),
 			);
 		});
 
@@ -318,7 +330,6 @@ describe('runtime', () => {
 			await executeMcpTool(ctx, () => ({ ...baseConfig, timeout: 7777 }));
 
 			expect(callTool).toHaveBeenCalledWith(
-				expect.anything(),
 				expect.anything(),
 				expect.objectContaining({ timeout: 7777, signal: abort.signal }),
 			);
