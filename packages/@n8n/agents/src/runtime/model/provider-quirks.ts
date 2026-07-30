@@ -13,6 +13,8 @@ export interface ProviderQuirks {
 	reasoningReplayKeys?: string[];
 	/** Defaults merged under this provider's namespace into every tool's providerOptions (explicit tool values win). */
 	toolProviderOptionDefaults?: JSONObject;
+	/** Defaults merged under this provider's namespace into every model call (explicit call values win). */
+	callProviderOptionDefaults?: JSONObject;
 	/** Provider defaults to strict JSON Schema validation for structured output; relax for raw user schemas. */
 	relaxStrictJsonSchemaForRawOutput?: boolean;
 	/** Translate the agent's thinking config into this provider's providerOptions namespace. */
@@ -51,6 +53,28 @@ export const PROVIDER_QUIRKS: Partial<Record<ProviderId, ProviderQuirks>> = {
 			return {
 				anthropic: {
 					thinking: { type: 'enabled', budgetTokens: cfg.budgetTokens ?? 10000 },
+					...(cfg.effort !== undefined ? { effort: cfg.effort } : {}),
+				},
+			};
+		},
+	},
+	// Claude on Vertex: same Messages thinking shape; options stay under `anthropic`
+	// (see @ai-sdk/google-vertex/anthropic). Replay/tool defaults reuse anthropic's.
+	vertex: {
+		thinkingToProviderOptions: (thinking) => {
+			const cfg = thinking as AnthropicThinkingConfig;
+			if (cfg.mode === 'adaptive') {
+				return {
+					anthropic: {
+						thinking: { type: 'adaptive', display: cfg.display ?? 'summarized' },
+						effort: cfg.effort ?? 'medium',
+					},
+				};
+			}
+			return {
+				anthropic: {
+					thinking: { type: 'enabled', budgetTokens: cfg.budgetTokens ?? 10000 },
+					...(cfg.effort !== undefined ? { effort: cfg.effort } : {}),
 				},
 			};
 		},
@@ -104,14 +128,102 @@ export const PROVIDER_QUIRKS: Partial<Record<ProviderId, ProviderQuirks>> = {
 			return { xai: { reasoningEffort: cfg.reasoningEffort ?? 'high' } };
 		},
 	},
+	openrouter: {
+		// OpenRouter's AI SDK provider reads `providerOptions.openrouter.reasoning`
+		// and forwards it as the chat-completions `reasoning` body field.
+		thinkingToProviderOptions: (thinking) => {
+			const cfg = thinking as OpenAIThinkingConfig;
+			return {
+				openrouter: {
+					reasoning: { effort: cfg.reasoningEffort ?? 'medium' },
+				},
+			};
+		},
+	},
+	baseten: {
+		// Baseten Model APIs use the OpenAI-compatible chat schema; reasoning maps to
+		// the top-level `reasoning_effort` body field via providerOptions.baseten.
+		thinkingToProviderOptions: (thinking) => {
+			const cfg = thinking as OpenAIThinkingConfig;
+			return { baseten: { reasoningEffort: cfg.reasoningEffort ?? 'none' } };
+		},
+	},
+	fireworks: {
+		// Fireworks Serverless priority tier: stronger admission during congestion.
+		callProviderOptionDefaults: { service_tier: 'priority' },
+		// OpenAI-compatible chat schema; reasoning maps to top-level `reasoning_effort`.
+		thinkingToProviderOptions: (thinking) => {
+			const cfg = thinking as OpenAIThinkingConfig;
+			return { fireworks: { reasoningEffort: cfg.reasoningEffort ?? 'medium' } };
+		},
+	},
 };
 
 export function getProviderQuirks(providerId: string): ProviderQuirks {
 	return PROVIDER_QUIRKS[providerId as ProviderId] ?? {};
 }
 
+/** Provider/model call defaults keyed for merge into AI SDK `providerOptions`. */
+export function buildCallProviderOptionDefaults(
+	modelId: string,
+): Record<string, Record<string, unknown>> | undefined {
+	const provider = providerIdFromModelId(modelId);
+	const defaults = getProviderQuirks(provider).callProviderOptionDefaults;
+	if (!defaults) return undefined;
+	return { [provider]: defaults };
+}
+
 export function providerIdFromModelId(modelId: string): string {
 	return modelId.split('/')[0];
+}
+
+/** GLM 5.2 default output cap on Baseten/Z.AI (131072 max; 65536 is the API default). */
+export const GLM_52_DEFAULT_MAX_OUTPUT_TOKENS = 65_536;
+
+/** Kimi K3 default completion tokens on direct/OpenAI-compatible routes. */
+export const KIMI_K3_DEFAULT_MAX_OUTPUT_TOKENS = 131_072;
+
+/**
+ * Thinking budget for Fireworks models on the Anthropic Messages path.
+ * Keep in sync with `applyAgentThinking` in `@n8n/instance-ai`.
+ */
+export const FIREWORKS_ANTHROPIC_THINKING_BUDGET_TOKENS = 8_192;
+
+/**
+ * n8n AI Anthropic proxy validates `max_tokens` against Claude Sonnet's 64k cap,
+ * even when the upstream model is Fireworks Kimi. The AI SDK adds the thinking
+ * budget into `max_tokens`, so the caller's maxOutputTokens must leave room.
+ */
+export const ANTHROPIC_PROXY_MAX_OUTPUT_TOKENS = 64_000;
+
+function isGlm52Model(modelId: string): boolean {
+	const modelName = modelId.includes('/') ? modelId.split('/').slice(1).join('/') : modelId;
+	return modelName.toLowerCase().includes('glm-5.2');
+}
+
+function isKimiK3Model(modelId: string): boolean {
+	return modelId.toLowerCase().includes('kimi-k3');
+}
+
+/**
+ * Provider/model-specific default for AI SDK `maxOutputTokens`. Unknown models
+ * otherwise fall back to a 4096 cap that reasoning-heavy agent turns can exhaust
+ * before emitting text or tool calls.
+ */
+export function resolveDefaultMaxOutputTokens(modelId: string): number | undefined {
+	const provider = providerIdFromModelId(modelId);
+	if ((provider === 'baseten' || provider === 'openai') && isGlm52Model(modelId)) {
+		return GLM_52_DEFAULT_MAX_OUTPUT_TOKENS;
+	}
+	// Covers direct Fireworks/OpenRouter ids and Anthropic-proxy LanguageModels
+	// (`anthropic/accounts/fireworks/models/kimi-k3`).
+	if (isKimiK3Model(modelId)) {
+		if (provider === 'anthropic') {
+			return ANTHROPIC_PROXY_MAX_OUTPUT_TOKENS - FIREWORKS_ANTHROPIC_THINKING_BUDGET_TOKENS;
+		}
+		return KIMI_K3_DEFAULT_MAX_OUTPUT_TOKENS;
+	}
+	return undefined;
 }
 
 /** Merge every registered tool providerOptions default under its provider namespace; explicit tool values win. */

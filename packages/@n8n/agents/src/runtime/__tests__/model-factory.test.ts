@@ -7,6 +7,7 @@ type ProviderOpts = {
 	baseURL?: string;
 	fetch?: typeof globalThis.fetch;
 	headers?: Record<string, string>;
+	includeUsage?: boolean;
 };
 
 // All providers are mocked via vi.mock so require() inside the registry entries
@@ -65,6 +66,27 @@ vi.mock('@ai-sdk/google', () => ({
 		fetch: opts?.fetch,
 		specificationVersion: 'v3',
 	}),
+}));
+
+vi.mock('@ai-sdk/google-vertex/anthropic', () => ({
+	createVertexAnthropic:
+		(opts?: {
+			project?: string;
+			location?: string;
+			googleAuthOptions?: { credentials?: Record<string, unknown> };
+			fetch?: typeof globalThis.fetch;
+			headers?: Record<string, string>;
+		}) =>
+		(model: string) => ({
+			provider: 'vertex',
+			modelId: model,
+			project: opts?.project,
+			location: opts?.location,
+			googleAuthOptions: opts?.googleAuthOptions,
+			fetch: opts?.fetch,
+			headers: opts?.headers,
+			specificationVersion: 'v3',
+		}),
 }));
 
 vi.mock('@ai-sdk/xai', () => ({
@@ -162,6 +184,7 @@ vi.mock('@ai-sdk/openai-compatible', () => ({
 		baseURL: opts.baseURL,
 		headers: opts.headers,
 		fetch: opts.fetch,
+		includeUsage: opts.includeUsage,
 		specificationVersion: 'v3',
 	}),
 }));
@@ -204,9 +227,9 @@ describe('createModel', () => {
 	});
 
 	it('should accept a string config', () => {
-		const model = createModel('anthropic/claude-sonnet-4-5') as unknown as Record<string, unknown>;
+		const model = createModel('anthropic/claude-opus-5') as unknown as Record<string, unknown>;
 		expect(model.provider).toBe('anthropic');
-		expect(model.modelId).toBe('claude-sonnet-4-5');
+		expect(model.modelId).toBe('claude-opus-5');
 	});
 
 	it('should accept an object config with baseURL', () => {
@@ -344,6 +367,71 @@ describe('createModel', () => {
 			expect(model.provider).toBe('openrouter');
 			expect(model.modelId).toBe('openai/gpt-4o');
 			expect(model.apiKey).toBe('or-test');
+		});
+
+		it('should create model for baseten via openai-compatible', () => {
+			const model = createModel({
+				id: 'baseten/zai-org/GLM-5.2-Fast',
+				apiKey: 'bt-test',
+			}) as unknown as Record<string, unknown>;
+			expect(model.provider).toBe('baseten');
+			expect(model.modelId).toBe('zai-org/GLM-5.2-Fast');
+			expect(model.apiKey).toBe('bt-test');
+			expect(model.baseURL).toBe('https://inference.baseten.co/v1');
+			expect(model.includeUsage).toBe(true);
+		});
+
+		it('should create model for fireworks via openai-compatible', () => {
+			const model = createModel({
+				id: 'fireworks/accounts/fireworks/models/llama-v3p1-70b-instruct',
+				apiKey: 'fw-test',
+			}) as unknown as Record<string, unknown>;
+			expect(model.provider).toBe('fireworks');
+			expect(model.modelId).toBe('accounts/fireworks/models/llama-v3p1-70b-instruct');
+			expect(model.apiKey).toBe('fw-test');
+			expect(model.baseURL).toBe('https://api.fireworks.ai/inference/v1');
+			expect(model.includeUsage).toBe(true);
+		});
+
+		it('should create model for vertex Anthropic with project/location/credentials', () => {
+			const credentials = {
+				type: 'service_account',
+				project_id: 'my-gcp',
+				client_email: 'bot@my-gcp.iam.gserviceaccount.com',
+				private_key: '-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----\n',
+			};
+			const sa = JSON.stringify(credentials);
+			const model = createModel({
+				id: 'vertex/claude-opus-4-8',
+				project: 'my-gcp',
+				location: 'us-east5',
+				googleCredentialsJson: sa,
+			}) as unknown as Record<string, unknown>;
+			expect(model.provider).toBe('vertex');
+			expect(model.modelId).toBe('claude-opus-4-8');
+			expect(model.project).toBe('my-gcp');
+			expect(model.location).toBe('us-east5');
+			expect(model.googleAuthOptions).toEqual({
+				credentials,
+			});
+		});
+
+		it('defaults vertex location to global when omitted', () => {
+			const model = createModel({
+				id: 'vertex/claude-opus-4-8',
+				project: 'my-gcp',
+			}) as unknown as Record<string, unknown>;
+			expect(model.location).toBe('global');
+		});
+
+		it('rejects invalid vertex googleCredentialsJson', () => {
+			expect(() =>
+				createModel({
+					id: 'vertex/claude-opus-4-8',
+					project: 'my-gcp',
+					googleCredentialsJson: 'not-json',
+				}),
+			).toThrow(/Invalid googleCredentialsJson/);
 		});
 
 		it('should create model for nvidia', () => {

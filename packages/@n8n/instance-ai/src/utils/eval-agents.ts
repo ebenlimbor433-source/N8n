@@ -3,6 +3,7 @@
 import { Agent, Tool, type GenerateResult, type ModelConfig } from '@n8n/agents';
 
 import { applyAgentThinking } from '../agent/apply-agent-thinking';
+import { parseModelHeadersJson } from './parse-model-headers';
 
 export { Tool };
 
@@ -21,6 +22,8 @@ const PROVIDER_API_KEY_ENV: Record<string, string> = {
 	anthropic: 'ANTHROPIC_API_KEY',
 	google: 'GOOGLE_GENERATIVE_AI_API_KEY',
 	openai: 'OPENAI_API_KEY',
+	baseten: 'BASETEN_API_KEY',
+	fireworks: 'FIREWORKS_API_KEY',
 	xai: 'XAI_API_KEY',
 };
 
@@ -30,6 +33,10 @@ export interface EvalModelConfig {
 	providerModelId: string;
 	apiKey: string;
 	url?: string;
+	headers?: Record<string, string>;
+	project?: string;
+	location?: string;
+	googleCredentialsJson?: string;
 }
 
 function getModelId(model?: string): string {
@@ -43,6 +50,8 @@ function getModelId(model?: string): string {
 
 function getApiKey(modelId: string): string {
 	const [provider] = modelId.split('/');
+	// Vertex uses GCP ADC / service-account JSON, not an API key.
+	if (provider === 'vertex') return '';
 	const providerKeyEnv = PROVIDER_API_KEY_ENV[provider];
 	const providerKey = providerKeyEnv ? process.env[providerKeyEnv] : undefined;
 	const key =
@@ -51,6 +60,7 @@ function getApiKey(modelId: string): string {
 		providerKey;
 
 	if (!key) {
+		if (hasHeaderOnlyCustomAuth()) return '';
 		throw new Error(
 			`Missing API key for eval model "${modelId}". Set N8N_INSTANCE_AI_MODEL_API_KEY${
 				provider === 'anthropic'
@@ -70,6 +80,39 @@ function getModelUrl(): string | undefined {
 	return url;
 }
 
+function getModelHeaders(): Record<string, string> | undefined {
+	return (
+		parseModelHeadersJson(process.env.EVAL_MODAL_LLM_HEADERS) ??
+		parseModelHeadersJson(process.env.N8N_INSTANCE_AI_MODEL_HEADERS)
+	);
+}
+
+function hasHeaderOnlyCustomAuth(): boolean {
+	return Boolean(getModelUrl() && getModelHeaders());
+}
+
+function trimmedEnvVar(name: string): string | undefined {
+	const value = process.env[name]?.trim();
+	if (!value) return undefined;
+	return value;
+}
+
+function getVertexProject(): string | undefined {
+	return trimmedEnvVar('N8N_INSTANCE_AI_VERTEX_PROJECT') ?? trimmedEnvVar('GOOGLE_VERTEX_PROJECT');
+}
+
+function getVertexLocation(): string {
+	return (
+		trimmedEnvVar('N8N_INSTANCE_AI_VERTEX_LOCATION') ??
+		trimmedEnvVar('GOOGLE_VERTEX_LOCATION') ??
+		'global'
+	);
+}
+
+function getVertexCredentialsJson(): string | undefined {
+	return trimmedEnvVar('N8N_INSTANCE_AI_VERTEX_CREDENTIALS');
+}
+
 export function resolveEvalModelConfig(model?: string): EvalModelConfig {
 	const modelId = getModelId(model);
 	const [provider, ...rest] = modelId.split('/');
@@ -78,12 +121,24 @@ export function resolveEvalModelConfig(model?: string): EvalModelConfig {
 	if (joinedProviderModelId.length > 0) {
 		providerModelId = joinedProviderModelId;
 	}
+	if (provider === 'vertex') {
+		return {
+			modelId,
+			provider,
+			providerModelId,
+			apiKey: '',
+			project: getVertexProject(),
+			location: getVertexLocation(),
+			googleCredentialsJson: getVertexCredentialsJson(),
+		};
+	}
 	return {
 		modelId,
 		provider,
 		providerModelId,
 		apiKey: getApiKey(modelId),
 		url: getModelUrl(),
+		headers: getModelHeaders(),
 	};
 }
 
@@ -108,8 +163,22 @@ const CACHE_PROVIDER_OPTS = {
  */
 function resolveAgentModel(model?: string, fallbackModelConfig?: ModelConfig): ModelConfig {
 	try {
-		const { modelId, apiKey, url } = resolveEvalModelConfig(model);
-		return { id: modelId, apiKey, url };
+		const { modelId, apiKey, url, headers, project, location, googleCredentialsJson } =
+			resolveEvalModelConfig(model);
+		if (modelId.startsWith('vertex/')) {
+			return {
+				id: modelId,
+				...(project ? { project } : {}),
+				...(location ? { location } : {}),
+				...(googleCredentialsJson ? { googleCredentialsJson } : {}),
+			};
+		}
+		return {
+			id: modelId,
+			apiKey,
+			url,
+			...(headers ? { headers } : {}),
+		};
 	} catch (error) {
 		if (fallbackModelConfig) return fallbackModelConfig;
 		throw error;
