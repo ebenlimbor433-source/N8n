@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { createTestingPinia } from '@pinia/testing';
 import userEvent from '@testing-library/user-event';
+import { waitFor } from '@testing-library/vue';
 import { ref } from 'vue';
 
 import { createComponentRenderer } from '@/__tests__/render';
@@ -84,15 +85,12 @@ vi.mock('@/features/execution/executions/executions.store', () => ({
 }));
 
 // Stub heavy children not under test.
-vi.mock('./TestCaseResultCard.vue', () => ({
+vi.mock('./TestCaseRunResult.vue', () => ({
 	default: {
-		name: 'TestCaseResultCard',
-		props: ['index'],
-		template: '<div :data-test-id="`stub-result-card-${index}`" />',
+		name: 'TestCaseRunResult',
+		props: ['index', 'expanded', 'separated'],
+		template: '<div :data-test-id="`stub-run-result-${index}`" />',
 	},
-}));
-vi.mock('../WizardSidepanel/CustomCheckModal.vue', () => ({
-	default: { name: 'CustomCheckModal', template: '<div />' },
 }));
 
 // ─── Renderer ────────────────────────────────────────────────────────────────
@@ -126,6 +124,39 @@ describe('TestCaseDetail', () => {
 		const { getByTestId } = renderComponent();
 		await userEvent.click(getByTestId('tests-detail-run'));
 		expect(mockPersistAndRunCase).toHaveBeenCalledWith('initial');
+	});
+
+	// The Config pane's collapse state lives on the reka-ui CollapsibleContent
+	// wrapping our config content.
+	function configPaneState(container: Element): string | null | undefined {
+		return container
+			.querySelector('[data-test-id="tests-detail-config"]')
+			?.closest('[data-state]')
+			?.getAttribute('data-state');
+	}
+
+	it('collapses the Config pane once a run dispatches successfully', async () => {
+		setup();
+		const { getByTestId, container } = renderComponent();
+		expect(configPaneState(container)).toBe('open');
+
+		await userEvent.click(getByTestId('tests-detail-run'));
+
+		// handleRun collapses Config only after persistAndRunCase resolves true.
+		await waitFor(() => expect(configPaneState(container)).toBe('closed'));
+	});
+
+	it('leaves the Config pane open when the run fails to dispatch', async () => {
+		setup();
+		mockPersistAndRunCase.mockResolvedValueOnce(false);
+		const { getByTestId, container } = renderComponent();
+
+		await userEvent.click(getByTestId('tests-detail-run'));
+
+		// Let the (failed) handler settle, then confirm Config was never collapsed —
+		// otherwise the user is stranded on a closed pane with no result to show.
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(configPaneState(container)).toBe('open');
 	});
 
 	it('returns to the list when the breadcrumb root is clicked', async () => {
@@ -180,16 +211,16 @@ describe('TestCaseDetail', () => {
 		expect(getByText('$json.x > 1')).toBeInTheDocument();
 	});
 
-	it('reuses the overview result card once a run is active for the case', async () => {
+	it('shows the latest-run pane once a run is active for the case', async () => {
 		const store = setup();
 		store.setActiveRow(2, 20);
 		store.setActiveRunId('run-1');
 		const { findByTestId } = renderComponent();
 		// Keyed by the active row index (= the case's runIndex).
-		expect(await findByTestId('stub-result-card-2')).toBeInTheDocument();
+		expect(await findByTestId('stub-run-result-2')).toBeInTheDocument();
 	});
 
-	it('does not show the result card before a run is triggered', () => {
+	it('does not show the latest-run pane before a run is triggered', () => {
 		setup();
 		const { queryByTestId } = renderComponent();
 		expect(queryByTestId('tests-detail-results')).toBeNull();
