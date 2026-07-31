@@ -120,23 +120,34 @@ describe('Microsoft SharePoint v2 — site selection', () => {
 		expect(thrown?.description).toContain('Sites.Read.All application permission');
 	});
 
-	it('keeps the permission-naming message for delegated refusals', async () => {
+	it('points delegated sign-ins without search rights at URL or ID mode', async () => {
 		ctx.getNodeParameter.mockReturnValue('microsoftOAuth2Api');
-		// Mirrors the transport's delegated 403 shape: the permission-naming
-		// message is set as the error option, as delegatedApiError does
-		apiRequest.mockRejectedValue(
-			new NodeApiError(
-				mock<INode>(),
-				{ message: 'refused' },
-				{
-					httpCode: '403',
-					message: 'the credential may be missing the Sites.Read.All permission',
-				},
-			),
-		);
+		apiRequest.mockRejectedValue(new NodeApiError(mock<INode>(), {}, { httpCode: '403' }));
 
-		// URL paste would hit the same refusal — the accurate message must survive
-		await expect(getSites.call(ctx)).rejects.toThrow(/Sites\.Read\.All/);
+		let thrown: NodeOperationError | undefined;
+		try {
+			await getSites.call(ctx);
+		} catch (error) {
+			thrown = error as NodeOperationError;
+		}
+
+		expect(thrown).toBeInstanceOf(NodeOperationError);
+		expect(thrown?.message).toBe('This credential cannot search sites');
+		const description = thrown?.description ?? '';
+		expect(description).toContain('URL or ID mode');
+		expect(description).toContain('Sites.Selected');
+		// Sites.Read.All is the optional, secondary path — not the primary instruction
+		expect(description.indexOf('URL or ID mode')).toBeLessThan(
+			description.indexOf('Sites.Read.All'),
+		);
+	});
+
+	it('passes through a non-403 delegated error unchanged', async () => {
+		ctx.getNodeParameter.mockReturnValue('microsoftOAuth2Api');
+		const original = new NodeApiError(mock<INode>(), { message: 'boom' }, { httpCode: '500' });
+		apiRequest.mockRejectedValue(original);
+
+		await expect(getSites.call(ctx)).rejects.toBe(original);
 	});
 
 	it('offers search first, with URL and ID modes alongside', () => {
