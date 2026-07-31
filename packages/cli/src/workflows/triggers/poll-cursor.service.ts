@@ -1,6 +1,11 @@
 import { Logger } from '@n8n/backend-common';
 import { PollerConfig } from '@n8n/config';
-import type { CreateExecutionPayload, OperationContext, PollerCursor } from '@n8n/db';
+import type {
+	CreateExecutionPayload,
+	OperationContext,
+	PollerCursor,
+	PollLeaseFence,
+} from '@n8n/db';
 import { PollerStateRepository, TransactionRunner } from '@n8n/db';
 import { Service } from '@n8n/di';
 import { ErrorReporter } from 'n8n-core';
@@ -11,6 +16,11 @@ import { WorkflowStaticDataService } from '@/workflows/workflow-static-data.serv
 
 /** Narrows a stored cursor, which the persistence layer types more loosely. */
 const toPollCursor = (cursor: PollerCursor): PollCursor => cursor as PollCursor;
+
+// Thrown inside a transaction callback so the whole transaction rolls back on a fence
+// miss: `ensureCursor` seeds the row with the staged cursor on a node's first poll, so
+// only a rollback undoes that write along with the rejected advance.
+class PollCursorFencedOut extends Error {}
 
 @Service()
 export class PollCursorService {
@@ -68,14 +78,16 @@ export class PollCursorService {
 		nodeId: string;
 		cursor: PollCursor;
 		payload: CreateExecutionPayload;
-	}): Promise<{ executionId: string; previousCursor: PollCursor }> {
-		const { workflowId, nodeId, cursor, payload } = args;
+		fence?: PollLeaseFence;
+	}): Promise<{ executionId: string; previousCursor: PollCursor } | null> {
+		const { workflowId, nodeId, cursor, payload, fence } = args;
 
-		return await this.transactionRunner.run({}, async (ctx) => {
-			const previousCursor = await this.stageCursor(workflowId, nodeId, cursor, ctx);
+		return await this.runFenced(async (ctx) => {
+			const previousCursor = await this.stageCursor(workflowId, nodeId, cursor, ctx, fence);
+			if (previousCursor === null) throw new PollCursorFencedOut();
 			const executionId = await this.executionPersistence.create(payload, ctx);
 			return { executionId, previousCursor };
-		});
+		}, null);
 	}
 
 	/**
@@ -88,15 +100,19 @@ export class PollCursorService {
 		nodeName: string;
 		cursor: PollCursor;
 		nodeStaticData: PollCursor;
-	}): Promise<void> {
-		const { workflowId, nodeId, nodeName, cursor, nodeStaticData } = args;
+		fence?: PollLeaseFence;
+	}): Promise<boolean> {
+		const { workflowId, nodeId, nodeName, cursor, nodeStaticData, fence } = args;
 
-		const previousCursor = await this.transactionRunner.run(
-			{},
-			async (ctx) => await this.stageCursor(workflowId, nodeId, cursor, ctx),
-		);
+		const previousCursor = await this.runFenced<PollCursor | false>(async (ctx) => {
+			const staged = await this.stageCursor(workflowId, nodeId, cursor, ctx, fence);
+			if (staged === null) throw new PollCursorFencedOut();
+			return staged;
+		}, false);
+		if (previousCursor === false) return false;
 
 		await this.mirrorToStaticData(workflowId, nodeName, cursor, nodeStaticData, previousCursor);
+		return true;
 	}
 
 	/**
@@ -187,14 +203,39 @@ export class PollCursorService {
 		nodeId: string,
 		cursor: PollCursor,
 		ctx: OperationContext,
-	): Promise<PollCursor> {
+		fence?: PollLeaseFence,
+	): Promise<PollCursor | null> {
 		const previousCursor = await this.pollerStateRepository.ensureCursor(
 			workflowId,
 			nodeId,
 			cursor,
 			ctx,
 		);
-		await this.pollerStateRepository.advanceCursor(workflowId, nodeId, cursor, ctx);
+		const advanced = await this.pollerStateRepository.advanceCursor(
+			workflowId,
+			nodeId,
+			cursor,
+			ctx,
+			fence,
+		);
+		if (!advanced) return null;
+
 		return toPollCursor(previousCursor);
+	}
+
+	// Must wrap `run` directly: `run` joins an existing transaction when given one rather
+	// than opening a new one, so catching further out would roll nothing back and the
+	// row `stageCursor` seeded would commit anyway. Safe only because neither
+	// `commitWithExecution` nor `commitCursorOnly` is ever called with a context of its own.
+	private async runFenced<T>(
+		work: (ctx: OperationContext) => Promise<T>,
+		fencedOutValue: T,
+	): Promise<T> {
+		try {
+			return await this.transactionRunner.run({}, work);
+		} catch (error) {
+			if (!(error instanceof PollCursorFencedOut)) throw error;
+			return fencedOutValue;
+		}
 	}
 }
