@@ -10,6 +10,7 @@ import type {
 	CronExpression,
 	ExecutionError,
 	IConnections,
+	IExecuteResponsePromiseData,
 	INode,
 	INodeExecutionData,
 	IPollFunctions,
@@ -19,7 +20,7 @@ import type {
 	WorkflowActivateMode,
 	WorkflowExecuteMode,
 } from 'n8n-workflow';
-import { mock } from 'vitest-mock-extended';
+import { mock, type MockProxy } from 'vitest-mock-extended';
 
 import type { ActiveExecutions } from '@/active-executions';
 import { DuplicateExecutionError } from '@/errors/duplicate-execution.error';
@@ -40,6 +41,7 @@ import type {
 import type { WorkflowStaticDataService } from '@/workflows/workflow-static-data.service';
 
 import { createNodeTypes } from './trigger-test-utils';
+import type { PollCursorService } from '../poll-cursor.service';
 import {
 	TriggerExecutionContextFactory,
 	type TriggerFailureHandler,
@@ -61,9 +63,12 @@ describe('TriggerExecutionContextFactory', () => {
 	const nodeTypes = createNodeTypes();
 
 	let factory: TriggerExecutionContextFactory;
+	let pollCursorService: MockProxy<PollCursorService>;
+	let scopedLogger: MockProxy<Logger>;
 
 	beforeEach(() => {
 		vi.clearAllMocks();
+		pollCursorService = mock<PollCursorService>({ enabled: false });
 		workflowStaticDataService.saveStaticData.mockResolvedValue(undefined);
 		workflowExecutionService.runWorkflow.mockResolvedValue('exec-123');
 		executionService.createErrorExecution.mockResolvedValue(undefined);
@@ -72,7 +77,7 @@ describe('TriggerExecutionContextFactory', () => {
 		);
 
 		scheduleTriggerJobRegistrar.interceptsNode.mockReturnValue(false);
-		const scopedLogger = mock<Logger>();
+		scopedLogger = mock<Logger>();
 		const rootLogger = mock<Logger>({ scoped: vi.fn().mockReturnValue(scopedLogger) });
 
 		factory = new TriggerExecutionContextFactory(
@@ -88,6 +93,7 @@ describe('TriggerExecutionContextFactory', () => {
 			scheduleTriggerJobRegistrar,
 			ownershipService,
 			nodeTypes,
+			pollCursorService,
 		);
 	});
 
@@ -492,6 +498,467 @@ describe('TriggerExecutionContextFactory', () => {
 				);
 				expect(executeErrorWorkflowSpy).toHaveBeenCalledWith(executionError, workflowData, mode);
 			});
+		});
+	});
+
+	describe('durable poll cursors', () => {
+		const additionalData = mock<IWorkflowExecuteAdditionalData>();
+		const mode: WorkflowExecuteMode = 'trigger';
+		const activation: WorkflowActivateMode = 'activate';
+		const pollData: INodeExecutionData[][] = [[{ json: { id: 1 } }]];
+
+		type RunnablePollFunctions = IPollFunctions &
+			Required<Pick<IPollFunctions, '__runPoll' | '__commitCursor'>>;
+
+		const buildWorkflow = () => {
+			const workflow = mock<Workflow>({ id: 'wf-1', name: 'Test Workflow' });
+			workflow.getStaticData.mockReturnValue({});
+			return workflow;
+		};
+
+		const buildContext = (workflow: Workflow, node: INode): RunnablePollFunctions => {
+			const getPollFunctions = factory.getExecutePollFunctions(
+				mock<IWorkflowBase>({ id: 'wf-1', name: 'Test Workflow' }),
+				additionalData,
+				mode,
+				activation,
+				async () => mock<IWorkflowBase>({ id: 'wf-1', name: 'Test Workflow' }),
+			);
+			return getPollFunctions(
+				workflow,
+				node,
+				additionalData,
+				mode,
+				activation,
+			) as RunnablePollFunctions;
+		};
+
+		let workflow: MockProxy<Workflow>;
+		let node: INode;
+		let context: RunnablePollFunctions;
+
+		/** The flag is read when the context is built, so a flag-on test rebuilds it. */
+		const buildDurableContext = () => {
+			vi.spyOn(pollCursorService, 'enabled', 'get').mockReturnValue(true);
+			context = buildContext(workflow, node);
+		};
+
+		beforeEach(() => {
+			pollCursorService.readCursor.mockResolvedValue(null);
+			pollCursorService.commitCursorOnly.mockResolvedValue(undefined);
+			pollCursorService.mirrorToStaticData.mockResolvedValue(undefined);
+			workflowExecutionService.runPolledWorkflow.mockResolvedValue('exec-polled');
+
+			workflow = buildWorkflow();
+			node = mock<INode>({ id: 'node-1', name: 'Poll Node' });
+			context = buildContext(workflow, node);
+		});
+
+		test('routes a staged cursor to runWorkflow and still saves static data when the flag is off', async () => {
+			await context.__runPoll(async () => {
+				context.setCursor({ lastItemId: 'a' });
+				context.__emit(pollData);
+			});
+			await sleep(0);
+
+			expect(workflowExecutionService.runWorkflow).toHaveBeenCalledTimes(1);
+			expect(workflowExecutionService.runPolledWorkflow).not.toHaveBeenCalled();
+			expect(workflowStaticDataService.saveStaticData).toHaveBeenCalledWith(workflow);
+		});
+
+		test('routes a staged cursor to runPolledWorkflow and skips saveStaticData when the flag is on', async () => {
+			buildDurableContext();
+			const responsePromise = createDeferredPromise<IExecuteResponsePromiseData>();
+
+			await context.__runPoll(async () => {
+				context.setCursor({ lastItemId: 'a' });
+				context.__emit(pollData, responsePromise);
+			});
+			await sleep(0);
+
+			expect(workflowExecutionService.runPolledWorkflow).toHaveBeenCalledWith(
+				expect.objectContaining({ id: 'wf-1' }),
+				node,
+				pollData,
+				additionalData,
+				mode,
+				{ lastItemId: 'a' },
+				workflow,
+				responsePromise,
+			);
+			expect(workflowExecutionService.runWorkflow).not.toHaveBeenCalled();
+			expect(workflowStaticDataService.saveStaticData).not.toHaveBeenCalled();
+		});
+
+		test('falls through to runWorkflow and reports it when the flag is on but nothing was staged', async () => {
+			buildDurableContext();
+
+			await context.__runPoll(async () => {
+				context.__emit(pollData);
+			});
+			await sleep(0);
+
+			expect(workflowExecutionService.runWorkflow).toHaveBeenCalledTimes(1);
+			expect(workflowExecutionService.runPolledWorkflow).not.toHaveBeenCalled();
+			expect(workflowStaticDataService.saveStaticData).toHaveBeenCalledWith(workflow);
+			expect(scopedLogger.debug).toHaveBeenCalledWith(
+				expect.stringContaining('emitted items without staging a cursor'),
+				{ workflowId: 'wf-1', nodeId: 'node-1' },
+			);
+		});
+
+		// A poll that neither emitted nor committed leaves its staged cursor behind; the
+		// next poll must not pick it up and commit an advance past items nobody carried.
+		const abandonedStaging = [
+			{
+				title: 'a poll that threw',
+				stage: async () => {
+					await expect(
+						context.__runPoll(async () => {
+							context.setCursor({ lastItemId: 'a' });
+							throw new Error('poll source unreachable');
+						}),
+					).rejects.toThrow('poll source unreachable');
+				},
+			},
+			{
+				title: 'an activation poll that skipped the commit',
+				stage: async () => {
+					await context.__runPoll(async () => {
+						context.setCursor({ lastItemId: 'a' });
+					});
+				},
+			},
+		];
+
+		test.each(abandonedStaging)(
+			'does not commit on a later poll a cursor staged by $title',
+			async ({ stage }) => {
+				buildDurableContext();
+				await stage();
+
+				await context.__runPoll(async () => {
+					await context.__commitCursor();
+				});
+
+				expect(pollCursorService.commitCursorOnly).not.toHaveBeenCalled();
+			},
+		);
+
+		test.each(abandonedStaging)(
+			'does not emit on a later poll a cursor staged by $title',
+			async ({ stage }) => {
+				buildDurableContext();
+				await stage();
+
+				await context.__runPoll(async () => {
+					context.__emit(pollData);
+				});
+				await sleep(0);
+
+				expect(workflowExecutionService.runPolledWorkflow).not.toHaveBeenCalled();
+				expect(workflowExecutionService.runWorkflow).toHaveBeenCalledTimes(1);
+			},
+		);
+
+		test('gives each of two overlapping polls of one node the cursor it staged itself', async () => {
+			buildDurableContext();
+
+			const slowPoll = context.__runPoll(async () => {
+				context.setCursor({ lastItemId: 'slow' });
+				await sleep(10);
+				context.__emit(pollData);
+			});
+
+			const fastPoll = context.__runPoll(async () => {
+				context.setCursor({ lastItemId: 'fast' });
+				context.__emit(pollData);
+			});
+
+			await Promise.all([slowPoll, fastPoll]);
+			await sleep(0);
+
+			expect(workflowExecutionService.runWorkflow).not.toHaveBeenCalled();
+			expect(workflowExecutionService.runPolledWorkflow).toHaveBeenCalledTimes(2);
+			const stagedCursors = workflowExecutionService.runPolledWorkflow.mock.calls.map(
+				(call) => call[5],
+			);
+			expect(stagedCursors).toEqual([{ lastItemId: 'fast' }, { lastItemId: 'slow' }]);
+		});
+
+		test('throws when a cursor is staged outside of a poll', () => {
+			buildDurableContext();
+
+			expect(() => context.setCursor({ lastItemId: 'a' })).toThrow(UnexpectedError);
+		});
+
+		test('discards and warns when a cursor is staged by a callback that outlives its poll', async () => {
+			buildDurableContext();
+			let lateSetCursor!: Promise<void>;
+
+			await context.__runPoll(async () => {
+				lateSetCursor = new Promise((resolve) => {
+					setTimeout(() => {
+						context.setCursor({ lastItemId: 'late' });
+						resolve();
+					}, 0);
+				});
+				await Promise.resolve();
+			});
+			await lateSetCursor;
+
+			await context.__runPoll(async () => {
+				await context.__commitCursor();
+			});
+
+			expect(pollCursorService.commitCursorOnly).not.toHaveBeenCalled();
+			expect(scopedLogger.warn).toHaveBeenCalledWith(
+				expect.stringContaining('staged a cursor after its poll had already finished'),
+				{ workflowId: 'wf-1', nodeId: 'node-1' },
+			);
+		});
+
+		test('keeps the staged cursors of two poll nodes built from one factory apart', async () => {
+			vi.spyOn(pollCursorService, 'enabled', 'get').mockReturnValue(true);
+			const firstNode = mock<INode>({ id: 'node-1', name: 'First Poll Node' });
+			const secondNode = mock<INode>({ id: 'node-2', name: 'Second Poll Node' });
+
+			const getPollFunctions = factory.getExecutePollFunctions(
+				mock<IWorkflowBase>({ id: 'wf-1', name: 'Test Workflow' }),
+				additionalData,
+				mode,
+				activation,
+				async () => mock<IWorkflowBase>({ id: 'wf-1', name: 'Test Workflow' }),
+			);
+			const firstContext = getPollFunctions(
+				workflow,
+				firstNode,
+				additionalData,
+				mode,
+				activation,
+			) as RunnablePollFunctions;
+			const secondContext = getPollFunctions(
+				workflow,
+				secondNode,
+				additionalData,
+				mode,
+				activation,
+			) as RunnablePollFunctions;
+
+			await firstContext.__runPoll(async () => {
+				firstContext.setCursor({ lastItemId: 'first-only' });
+
+				await secondContext.__runPoll(async () => {
+					secondContext.__emit(pollData);
+				});
+				await sleep(0);
+
+				expect(workflowExecutionService.runPolledWorkflow).not.toHaveBeenCalled();
+				expect(workflowExecutionService.runWorkflow).toHaveBeenCalledTimes(1);
+
+				firstContext.__emit(pollData);
+			});
+			await sleep(0);
+
+			expect(workflowExecutionService.runPolledWorkflow).toHaveBeenCalledTimes(1);
+			expect(workflowExecutionService.runPolledWorkflow).toHaveBeenCalledWith(
+				expect.anything(),
+				firstNode,
+				pollData,
+				additionalData,
+				mode,
+				{ lastItemId: 'first-only' },
+				workflow,
+				undefined,
+			);
+		});
+
+		test.each([{ stored: { lastItemId: 'from-db' } }, { stored: null }])(
+			"resolves getCursor to what the service stored ($stored), seeded with the node's static data",
+			async ({ stored }) => {
+				buildDurableContext();
+				workflow.getStaticData.mockReturnValue({ lastItemId: 'from-static-data' });
+				pollCursorService.readCursor.mockResolvedValue(stored);
+
+				await context.__runPoll(async () => {
+					await expect(context.getCursor()).resolves.toEqual(stored);
+				});
+
+				expect(pollCursorService.readCursor).toHaveBeenCalledWith('wf-1', 'node-1', 'Poll Node', {
+					lastItemId: 'from-static-data',
+				});
+			},
+		);
+
+		test('resolves getCursor to the cursor staged earlier in the same poll', async () => {
+			buildDurableContext();
+			pollCursorService.readCursor.mockResolvedValue({ lastItemId: 'from-db' });
+
+			await context.__runPoll(async () => {
+				context.setCursor({ lastItemId: 'staged' });
+
+				await expect(context.getCursor()).resolves.toEqual({ lastItemId: 'staged' });
+			});
+
+			expect(pollCursorService.readCursor).not.toHaveBeenCalled();
+		});
+
+		test('keeps the staged cursor safe from a later mutation of the object the node passed', async () => {
+			buildDurableContext();
+			const staged = { lastItemId: 'a' };
+
+			await context.__runPoll(async () => {
+				context.setCursor(staged, { persistOnEmpty: true });
+				staged.lastItemId = 'mutated-after-staging';
+				await context.__commitCursor();
+			});
+
+			expect(pollCursorService.commitCursorOnly).toHaveBeenCalledWith(
+				expect.objectContaining({ cursor: { lastItemId: 'a' } }),
+			);
+		});
+
+		test.each([
+			{ title: 'staged no cursor', stage: () => {}, committed: null },
+			{
+				title: 'staged a cursor with no keys',
+				stage: () => context.setCursor({}),
+				committed: null,
+			},
+			{
+				title: 'replaced a staged cursor with one that has no keys',
+				stage: () => {
+					context.setCursor({ lastItemId: 'a' });
+					context.setCursor({});
+				},
+				committed: null,
+			},
+			{
+				title: 'replaced a staged cursor with another',
+				stage: () => {
+					context.setCursor({ lastItemId: 'a', etag: 'v1' }, { persistOnEmpty: true });
+					context.setCursor({ lastItemId: 'b' }, { persistOnEmpty: true });
+				},
+				committed: { lastItemId: 'b' },
+			},
+			{
+				title: 'staged one cursor',
+				stage: () => context.setCursor({ lastItemId: 'a' }, { persistOnEmpty: true }),
+				committed: { lastItemId: 'a' },
+			},
+			{
+				title: 'staged a cursor without opting into persistOnEmpty',
+				stage: () => context.setCursor({ lastItemId: 'a' }),
+				committed: null,
+			},
+		])('commits $committed when the poll $title', async ({ stage, committed }) => {
+			buildDurableContext();
+
+			await context.__runPoll(async () => {
+				stage();
+				await context.__commitCursor();
+			});
+
+			if (committed === null) {
+				expect(pollCursorService.commitCursorOnly).not.toHaveBeenCalled();
+			} else {
+				expect(pollCursorService.commitCursorOnly).toHaveBeenCalledWith({
+					workflowId: 'wf-1',
+					nodeId: 'node-1',
+					nodeName: 'Poll Node',
+					cursor: committed,
+					nodeStaticData: {},
+				});
+			}
+		});
+
+		test.each([
+			{
+				title: 'a second commit in the same poll',
+				carry: async () => {
+					await context.__commitCursor();
+					await context.__commitCursor();
+				},
+				commits: 1,
+				polledRuns: 0,
+				legacyRuns: 0,
+			},
+			{
+				title: 'a commit after an emit already carried it',
+				carry: async () => {
+					context.__emit(pollData);
+					await sleep(0);
+					await context.__commitCursor();
+				},
+				commits: 0,
+				polledRuns: 1,
+				legacyRuns: 0,
+			},
+			{
+				title: 'an emit after a commit already carried it',
+				carry: async () => {
+					await context.__commitCursor();
+					context.__emit(pollData);
+					await sleep(0);
+				},
+				commits: 1,
+				polledRuns: 0,
+				legacyRuns: 1,
+			},
+		])(
+			'carries a staged cursor exactly once, given $title',
+			async ({ carry, commits, polledRuns, legacyRuns }) => {
+				buildDurableContext();
+
+				await context.__runPoll(async () => {
+					context.setCursor({ lastItemId: 'a' }, { persistOnEmpty: true });
+					await carry();
+				});
+				await sleep(0);
+
+				expect(pollCursorService.commitCursorOnly).toHaveBeenCalledTimes(commits);
+				expect(workflowExecutionService.runPolledWorkflow).toHaveBeenCalledTimes(polledRuns);
+				expect(workflowExecutionService.runWorkflow).toHaveBeenCalledTimes(legacyRuns);
+			},
+		);
+
+		test('leaves cursor reads and commits to the static data when the flag is off', async () => {
+			workflow.getStaticData.mockReturnValue({ lastItemId: 'from-static-data' });
+
+			await context.__runPoll(async () => {
+				await expect(context.getCursor()).resolves.toEqual({ lastItemId: 'from-static-data' });
+				await context.__commitCursor();
+			});
+
+			expect(pollCursorService.readCursor).not.toHaveBeenCalled();
+			expect(pollCursorService.commitCursorOnly).not.toHaveBeenCalled();
+		});
+
+		test('propagates a failing cursor commit to the engine that called it', async () => {
+			buildDurableContext();
+			const commitError = new Error('poller state write failed');
+			pollCursorService.commitCursorOnly.mockRejectedValue(commitError);
+
+			await expect(
+				context.__runPoll(async () => {
+					context.setCursor({ lastItemId: 'a' }, { persistOnEmpty: true });
+					await context.__commitCursor();
+				}),
+			).rejects.toThrow(commitError);
+		});
+
+		test('logs a failing polled run rather than leaving the rejection unhandled', async () => {
+			buildDurableContext();
+			const runError = new Error('the polled run could not be committed');
+			workflowExecutionService.runPolledWorkflow.mockRejectedValue(runError);
+
+			await context.__runPoll(async () => {
+				context.setCursor({ lastItemId: 'a' });
+				context.__emit(pollData);
+			});
+			await sleep(0);
+
+			expect(scopedLogger.error).toHaveBeenCalledWith(runError.message, { error: runError });
 		});
 	});
 
