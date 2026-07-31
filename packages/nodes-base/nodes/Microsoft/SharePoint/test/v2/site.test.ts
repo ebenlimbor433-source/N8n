@@ -122,7 +122,15 @@ describe('Microsoft SharePoint v2 — site selection', () => {
 
 	it('points delegated sign-ins without search rights at URL or ID mode', async () => {
 		ctx.getNodeParameter.mockReturnValue('microsoftOAuth2Api');
-		apiRequest.mockRejectedValue(new NodeApiError(mock<INode>(), {}, { httpCode: '403' }));
+		// The old permission-naming message must be replaced, not merely unread —
+		// mock it present so a leak would show up in the assertions below
+		apiRequest.mockRejectedValue(
+			new NodeApiError(
+				mock<INode>(),
+				{},
+				{ httpCode: '403', message: 'the credential may be missing the Sites.Read.All permission' },
+			),
+		);
 
 		let thrown: NodeOperationError | undefined;
 		try {
@@ -140,6 +148,9 @@ describe('Microsoft SharePoint v2 — site selection', () => {
 		expect(description.indexOf('URL or ID mode')).toBeLessThan(
 			description.indexOf('Sites.Read.All'),
 		);
+		// The transport's original wording must not survive into the new message
+		expect(thrown?.message).not.toContain('missing');
+		expect(description).not.toContain('missing');
 	});
 
 	it('passes through a non-403 delegated error unchanged', async () => {
@@ -148,6 +159,13 @@ describe('Microsoft SharePoint v2 — site selection', () => {
 		apiRequest.mockRejectedValue(original);
 
 		await expect(getSites.call(ctx)).rejects.toBe(original);
+	});
+
+	it('passes through a non-NodeApiError delegated rejection unchanged', async () => {
+		ctx.getNodeParameter.mockReturnValue('microsoftOAuth2Api');
+		apiRequest.mockRejectedValue(new Error('boom'));
+
+		await expect(getSites.call(ctx)).rejects.toThrow('boom');
 	});
 
 	it('offers search first, with URL and ID modes alongside', () => {
