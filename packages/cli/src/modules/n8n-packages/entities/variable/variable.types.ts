@@ -1,7 +1,7 @@
 import type { User } from '@n8n/db';
 
 import type { PackageWriter } from '../../io/package-writer';
-import type { VariableMissingMode } from '../../n8n-packages.types';
+import type { VariableConflictPolicy, VariableMissingMode } from '../../n8n-packages.types';
 import type { ManifestEntry } from '../../spec/manifest.schema';
 import type { PackageVariableRequirement } from '../../spec/requirements.schema';
 
@@ -32,6 +32,7 @@ export type PlacedVariableRequirement = PackageVariableRequirement & {
 export interface VariableImportRequest {
 	requirements: PlacedVariableRequirement[] | undefined;
 	missingMode: VariableMissingMode;
+	conflictPolicy: VariableConflictPolicy;
 }
 
 export interface VariableResolutionFailure {
@@ -44,6 +45,19 @@ export interface VariableCreation {
 	projectId?: string;
 	value?: string;
 	usedByWorkflows: string[];
+}
+
+export interface VariableConflict {
+	name: string;
+	projectId?: string;
+	usedByWorkflows: string[];
+}
+
+export interface VariableOverwrite {
+	variableId: string;
+	name: string;
+	projectId?: string;
+	value: string;
 }
 
 export interface VariableLimitFailure {
@@ -104,10 +118,13 @@ export interface VariableImportPlan {
 	matched: string[];
 	missing: VariableResolutionFailure[];
 	creations: VariableCreation[];
+	conflicts: VariableConflict[];
+	overwrites: VariableOverwrite[];
 }
 
 export interface VariableApplyResult {
 	created: string[];
 	stubbed: string[];
 	skippedExisting: string[];
+	updated: string[];
 }

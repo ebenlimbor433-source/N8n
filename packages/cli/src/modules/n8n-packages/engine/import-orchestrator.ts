@@ -58,7 +58,7 @@ import type {
 } from '../n8n-packages.types';
 import type { PackageWorkflowRequirement } from '../spec/requirements.schema';
 import { toImportBlockedError } from './import-blocked.error';
-import { assertVariableCreationAllowed } from './import-gates';
+import { assertVariableCreationAllowed, assertVariableUpdateAllowed } from './import-gates';
 
 export interface ImportOrchestrationInput {
 	context: ImportContext;
@@ -122,8 +122,8 @@ export class ImportOrchestrator {
 	) {}
 
 	/**
-	 * Gates variable creation in instance-to-project order so the broadest cause wins: licence and API
-	 * key scope, then each scope's create permission, then the quota. An unlicensed instance also reports
+	 * Gates variable writes in instance-to-project order so the broadest cause wins: licence and API
+	 * key scope, then each scope's write permission, then the quota. An unlicensed instance also reports
 	 * a zero quota, which would otherwise surface as a limit issue instead of the real cause.
 	 */
 	async assertNotBlocked(
@@ -131,20 +131,30 @@ export class ImportOrchestrator {
 		options: { apiKeyScopes: string[] | undefined },
 	): Promise<void> {
 		const creations = plans.flatMap((plan) => plan.variablePlan.creations);
+		const overwrites = plans.flatMap((plan) => plan.variablePlan.overwrites);
 
 		assertVariableCreationAllowed({
 			licenseState: this.licenseState,
 			apiKeyScopes: options.apiKeyScopes,
 			hasCreations: creations.length > 0,
 		});
+		assertVariableUpdateAllowed({
+			licenseState: this.licenseState,
+			apiKeyScopes: options.apiKeyScopes,
+			hasOverwrites: overwrites.length > 0,
+		});
 
 		for (const { input, variablePlan } of plans) {
-			if (variablePlan.creations.length === 0) continue;
-			await this.variableImporter.assertCanCreate(
-				input.context,
-				variablePlan.creations,
-				input.projectPendingCreation ?? false,
-			);
+			if (variablePlan.creations.length > 0) {
+				await this.variableImporter.assertCanCreate(
+					input.context,
+					variablePlan.creations,
+					input.projectPendingCreation ?? false,
+				);
+			}
+			if (variablePlan.overwrites.length > 0) {
+				await this.variableImporter.assertCanUpdate(input.context, variablePlan.overwrites);
+			}
 		}
 
 		const issues = plans.flatMap((plan) => plan.blockingIssues);
@@ -241,11 +251,7 @@ export class ImportOrchestrator {
 		} = plan;
 		const { context, credentialRequest } = input;
 
-		// Variables and tags go first: their creations are the apply steps that can still fail
-		// after the blocking-issue gate (a near-quota or unique-index race), and they depend on
-		// nothing below — applying them before any other write keeps a raced import from
-		// persisting anything else.
-		const variableResult = await this.variableImporter.apply(context, variablePlan);
+		// Tags go first because the workflow write attaches them by id.
 		await this.tagImporter.apply(context, tagPlan);
 
 		const folderSummaries = await this.folderImporter.apply(folderContext, folderPlan);
@@ -282,6 +288,11 @@ export class ImportOrchestrator {
 				...(seedWorkflowBindings ? { workflows: seedWorkflowBindings } : {}),
 			}),
 		);
+
+		// Last of the writes: an overwrite is the only step that rewrites pre-existing data, and no
+		// step above reads a variable, since `$vars` resolves by name at runtime. Still ahead of the
+		// publish sweep, which evaluates trigger parameters against variable values.
+		const variableResult = await this.variableImporter.apply(context, variablePlan);
 
 		return {
 			workflowOutcomes: outcomes.map((outcome) =>
@@ -343,6 +354,9 @@ export class ImportOrchestrator {
 			...this.variableImporter
 				.blockingFailures(variableRequest, variablePlan)
 				.map((failure): BlockingIssue => ({ type: 'variable-unresolved', ...failure })),
+			...this.variableImporter
+				.blockingConflicts(variableRequest, variablePlan)
+				.map((conflict): BlockingIssue => ({ type: 'variable-conflict', ...conflict })),
 			...missingNodeTypeBlockingFailures(missingNodeTypeMode, missingNodeTypes).map(
 				({ type, typeVersion, usedByWorkflows }): BlockingIssue => ({
 					type: 'missing-node-type',
