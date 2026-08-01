@@ -1,0 +1,27 @@
+# Debian (glibc) variant of ./Dockerfile, for glibc-only vendor client
+# libraries (e.g. Oracle Instant Client) that customers layer on top.
+# Pinned to a multi-arch index digest (linux/amd64 + linux/arm64) for
+# reproducible builds. Bump the tag and digest together when updating.
+FROM dhi.io/node:24.18.0-debian13-dev@sha256:f840f3c488c579e78e6dffdf62dda5d9560eeac9f9d685778c7e14e6822e5b76
+
+# openssl provides c_rehash for the /opt/custom-certificates entrypoint flow.
+# msttcorefonts omitted: Debian's installer needs contrib + EULA, and the DHI
+# mirror serves main only. apt is kept — extending this image is its purpose.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        openssh-client \
+        graphicsmagick \
+        tini \
+        tzdata \
+        ca-certificates \
+        openssl \
+    && rm -rf /var/lib/apt/lists/* /tmp/*
+
+# Node ships at /usr/bin; symlink it to /usr/local/bin so the path matches
+# what the cloud launch and AppArmor profile expect.
+RUN mkdir -p /usr/local/bin && ln -sf /usr/bin/node /usr/local/bin/node
+
+WORKDIR /home/node
+# Global npm modules install under /usr/local; set NODE_PATH so packages
+# added via `npm install -g` are require()-able at runtime.
+ENV NODE_PATH=/usr/local/lib/node_modules
+EXPOSE 5678/tcp
