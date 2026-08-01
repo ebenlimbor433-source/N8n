@@ -16,6 +16,7 @@ import {
 	ErrorReporter,
 	establishExecutionContext,
 	ExecutionContextService,
+	requestAsNodeInput,
 	WAITING_TOKEN_QUERY_PARAM,
 } from 'n8n-core';
 import type {
@@ -415,7 +416,9 @@ function reconcileSeededExecutionStack(
 	if (!executionData?.nodeExecutionStack) return;
 
 	if (
-		[MICROSOFT_AGENT365_TRIGGER_NODE_TYPE, CHAT_TRIGGER_NODE_TYPE].includes(workflowStartNode.type)
+		[MCP_TRIGGER_NODE_TYPE, MICROSOFT_AGENT365_TRIGGER_NODE_TYPE, CHAT_TRIGGER_NODE_TYPE].includes(
+			workflowStartNode.type,
+		)
 	) {
 		merge(executionData.nodeExecutionStack, nodeExecutionStack);
 	} else if (shouldEstablishTriggerIdentity(workflowStartNode)) {
@@ -875,6 +878,9 @@ export async function executeWebhook(
 			if (isMcpToolCall(mcpToolCallValue)) {
 				runData.mcpToolCall = mcpToolCallValue;
 			}
+
+			// The worker has no access to the request, so carry its node input over
+			runData.mcpToolInput = requestAsNodeInput(req);
 
 			// Handle MCP list tools relay - forward to main with SSE transport via pub/sub
 			const mcpListToolsRelayValue =
