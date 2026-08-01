@@ -68,6 +68,13 @@ export class AiGatewayService {
 	) {}
 
 	/**
+	 * Instance-level n8n Connect enablement (ENV), plus assistant base URL.
+	 */
+	isEnabled(): boolean {
+		return this.globalConfig.aiGateway.enabled && !!this.globalConfig.aiAssistant.baseUrl;
+	}
+
+	/**
 	 * Performs a request against the AI Gateway and returns the parsed body.
 	 */
 	private async gatewayRequest<T>(
@@ -149,6 +156,9 @@ export class AiGatewayService {
 	}): Promise<ICredentialDataDecryptedObject> {
 		if (!this.licenseState.isAiGatewayLicensed()) {
 			throw new FeatureNotLicensedError(LICENSE_FEATURES.AI_GATEWAY);
+		}
+		if (!this.isEnabled()) {
+			throw new UserError('n8n Connect is not enabled on this instance.');
 		}
 
 		const baseUrl = this.requireBaseUrl();
@@ -302,12 +312,14 @@ export class AiGatewayService {
 	}
 
 	/**
-	 * Returns `{ available: true, config }` when the AI Gateway is both licensed
-	 * AND its config fetches successfully; `{ available: false }` otherwise.
+	 * Returns `{ available: true, config }` when n8n Connect is enabled, licensed,
+	 * and its config fetches successfully; `{ available: false }` otherwise.
 	 * Never propagates gateway or config errors.
 	 */
 	async isAvailable(): Promise<AiGatewayAvailability> {
-		if (!this.licenseState.isAiGatewayLicensed()) return { available: false };
+		if (!this.isEnabled() || !this.licenseState.isAiGatewayLicensed()) {
+			return { available: false };
+		}
 		try {
 			const config = await this.getGatewayConfig();
 			return { available: true, config };

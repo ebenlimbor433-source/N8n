@@ -1308,7 +1308,9 @@ function createNodeAdapterServiceForTests(
 		{} as unknown as ConstructorParameters<typeof InstanceAiAdapterService>[30],
 		{} as unknown as ConstructorParameters<typeof InstanceAiAdapterService>[31],
 		mock<OutboundHttp>() as unknown as ConstructorParameters<typeof InstanceAiAdapterService>[32],
-		{} as unknown as ConstructorParameters<typeof InstanceAiAdapterService>[33],
+		{ isEnabled: vi.fn().mockReturnValue(false) } as unknown as ConstructorParameters<
+			typeof InstanceAiAdapterService
+		>[33],
 		{} as unknown as ConstructorParameters<typeof InstanceAiAdapterService>[34],
 		nodeCatalogService,
 	);
@@ -1664,7 +1666,9 @@ function createDataTableAdapterForTests(overrides?: {
 		{} as unknown as ConstructorParameters<typeof InstanceAiAdapterService>[30],
 		{} as unknown as ConstructorParameters<typeof InstanceAiAdapterService>[31],
 		mock<OutboundHttp>() as unknown as ConstructorParameters<typeof InstanceAiAdapterService>[32],
-		{} as unknown as ConstructorParameters<typeof InstanceAiAdapterService>[33],
+		{ isEnabled: vi.fn().mockReturnValue(false) } as unknown as ConstructorParameters<
+			typeof InstanceAiAdapterService
+		>[33],
 		{} as unknown as ConstructorParameters<typeof InstanceAiAdapterService>[34],
 	);
 
@@ -1990,7 +1994,9 @@ function createWorkflowAdapterForTests(overrides?: {
 		mockAiBuilderTemporaryWorkflowRepository as unknown as AiBuilderTemporaryWorkflowRepository,
 		{} as unknown as ConstructorParameters<typeof InstanceAiAdapterService>[31],
 		mock<OutboundHttp>() as unknown as ConstructorParameters<typeof InstanceAiAdapterService>[32],
-		{} as unknown as ConstructorParameters<typeof InstanceAiAdapterService>[33],
+		{ isEnabled: vi.fn().mockReturnValue(false) } as unknown as ConstructorParameters<
+			typeof InstanceAiAdapterService
+		>[33],
 		{} as unknown as ConstructorParameters<typeof InstanceAiAdapterService>[34],
 	);
 
@@ -2795,7 +2801,9 @@ function createExecutionAdapterForTests(overrides?: { sharingEnabled?: boolean }
 		{} as unknown as ConstructorParameters<typeof InstanceAiAdapterService>[30],
 		{} as unknown as ConstructorParameters<typeof InstanceAiAdapterService>[31],
 		mock<OutboundHttp>() as unknown as ConstructorParameters<typeof InstanceAiAdapterService>[32],
-		{} as unknown as ConstructorParameters<typeof InstanceAiAdapterService>[33],
+		{ isEnabled: vi.fn().mockReturnValue(false) } as unknown as ConstructorParameters<
+			typeof InstanceAiAdapterService
+		>[33],
 		{} as unknown as ConstructorParameters<typeof InstanceAiAdapterService>[34],
 	);
 
@@ -3057,7 +3065,9 @@ function createRunAdapterForTests(
 		{} as unknown as ConstructorParameters<typeof InstanceAiAdapterService>[30],
 		{} as unknown as ConstructorParameters<typeof InstanceAiAdapterService>[31],
 		mock<OutboundHttp>() as unknown as ConstructorParameters<typeof InstanceAiAdapterService>[32],
-		{} as unknown as ConstructorParameters<typeof InstanceAiAdapterService>[33],
+		{ isEnabled: vi.fn().mockReturnValue(false) } as unknown as ConstructorParameters<
+			typeof InstanceAiAdapterService
+		>[33],
 		{} as unknown as ConstructorParameters<typeof InstanceAiAdapterService>[34],
 	);
 
@@ -3511,10 +3521,14 @@ function createAdapterWithGatewayMock(
 	overrides?: {
 		credentialsService?: unknown;
 		telemetry?: unknown;
+		enabled?: boolean;
 		licensed?: boolean;
 	},
 ): InstanceAiAdapterService {
-	const aiGatewayService = { getGatewayConfig };
+	const aiGatewayService = {
+		getGatewayConfig,
+		isEnabled: vi.fn().mockReturnValue(overrides?.enabled ?? true),
+	};
 	const args = Array.from(
 		{ length: 35 },
 		() => ({}) as unknown as ConstructorParameters<typeof InstanceAiAdapterService>[number],
@@ -3540,8 +3554,6 @@ function createAdapterWithGatewayMock(
 		getPreferences: vi.fn().mockReturnValue({ branchReadOnly: false }),
 	} as unknown as ConstructorParameters<typeof InstanceAiAdapterService>[21];
 	args[25] = {
-		// Gateway exposure is gated on the AI Gateway license; default these
-		// gateway-focused fixtures to licensed so they exercise the enabled path.
 		isLicensed: vi.fn().mockReturnValue(overrides?.licensed ?? true),
 	} as unknown as ConstructorParameters<typeof InstanceAiAdapterService>[25];
 	args[29] = (overrides?.telemetry ?? {
@@ -3586,7 +3598,19 @@ describe('getGatewayConfigOrNull', () => {
 		await expect(callGet(adapter)).resolves.toBeNull();
 	});
 
-	it('returns null without calling the service when the AI Gateway license is absent', async () => {
+	it('returns null without calling the service when n8n Connect is disabled', async () => {
+		const getGatewayConfig = vi.fn().mockResolvedValue({
+			nodes: ['openAi'],
+			credentialTypes: ['openAiApi'],
+			providerConfig: {},
+		});
+		const adapter = createAdapterWithGatewayMock(getGatewayConfig, { enabled: false });
+
+		await expect(callGet(adapter)).resolves.toBeNull();
+		expect(getGatewayConfig).not.toHaveBeenCalled();
+	});
+
+	it('returns null without calling the service when the AI Gateway is not licensed', async () => {
 		const getGatewayConfig = vi.fn().mockResolvedValue({
 			nodes: ['openAi'],
 			credentialTypes: ['openAiApi'],
