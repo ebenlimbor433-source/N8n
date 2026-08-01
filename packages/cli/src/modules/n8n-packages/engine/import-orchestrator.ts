@@ -42,6 +42,8 @@ import type {
 	WorkflowImportPlan,
 } from '../entities/workflow/workflow-import.types';
 import { WorkflowImporter } from '../entities/workflow/workflow-importer';
+import type { WorkflowRemovalPlan } from '../entities/workflow/workflow-removal.types';
+import { WorkflowRemover } from '../entities/workflow/workflow-remover';
 import { WorkflowPublisher } from '../entities/workflow/workflow-publisher';
 import type { WorkflowPublishingBlockedReason } from '../entities/workflow/workflow-publishing-policy.types';
 import { createBindings } from '../n8n-packages.types';
@@ -50,10 +52,11 @@ import type {
 	ImportBindingMap,
 	ImportContext,
 	ImportedFolderSummary,
-	ImportFolderProperties,
 	ImportWorkflowProperties,
 	MissingNodeTypeMode,
 	PackageImportBindings,
+	RemovedWorkflowSummary,
+	ResolvedImportFolderProperties,
 } from '../n8n-packages.types';
 import { toImportBlockedError } from './import-blocked.error';
 import type { PackageWorkflowRequirement } from '../spec/requirements.schema';
@@ -66,7 +69,7 @@ export interface ImportOrchestrationInput {
 	dataTableRequest: DataTableImportRequest;
 	variableRequest: VariableImportRequest;
 	tagRequest: TagImportRequest;
-	options: ImportWorkflowProperties & ImportFolderProperties;
+	options: ImportWorkflowProperties & ResolvedImportFolderProperties;
 	/** The target project does not exist yet and will be created by this import (project packages). */
 	projectPendingCreation?: boolean;
 	/** Sub-workflow dependency graph from the manifest, used to order the import. */
@@ -79,6 +82,7 @@ export interface ImportOrchestrationInput {
  */
 export interface ImportContentResult {
 	workflowOutcomes: PersistedWorkflowOutcome[];
+	removedWorkflows: RemovedWorkflowSummary[];
 	folderSummaries: ImportedFolderSummary[];
 	bindings: PackageImportBindings;
 	credentialResult: CredentialApplyResult;
@@ -97,6 +101,7 @@ export interface ImportPlan {
 	dataTablePlan: DataTableImportPlan;
 	variablePlan: VariableImportPlan;
 	tagPlan: TagImportPlan;
+	removalPlan: WorkflowRemovalPlan;
 	missingNodeTypes: MissingNodeTypeRequirement[];
 	blockingIssues: BlockingIssue[];
 }
@@ -114,6 +119,7 @@ export class ImportOrchestrator {
 		private readonly tagImporter: TagImporter,
 		private readonly folderImporter: FolderImporter,
 		private readonly workflowImporter: WorkflowImporter,
+		private readonly workflowRemover: WorkflowRemover,
 		private readonly workflowPublisher: WorkflowPublisher,
 		private readonly nodeTypes: NodeTypes,
 	) {}
@@ -163,6 +169,15 @@ export class ImportOrchestrator {
 		const folderContext = { ...context, folderConflictPolicy: options.folderConflictPolicy };
 		const folderPlan = await this.folderImporter.plan(folderContext, folders);
 
+		const removalPlan = await this.workflowRemover.plan(context, {
+			folderConflictPolicy: options.folderConflictPolicy,
+			deletionPolicy: options.overwriteDeletionPolicy,
+			workflowItems: workflowPlan.items,
+			packageFolderIds: folders.map(({ sourceFolderId }) => sourceFolderId),
+			subWorkflowRequirementIds: input.subWorkflowRequirements?.map(({ id }) => id),
+			projectPendingCreation: input.projectPendingCreation,
+		});
+
 		// Skipped workflows are never written, so their node types don't gate the import.
 		const missingNodeTypes = collectMissingNodeTypes(
 			workflowPlan.items.filter((item) => item.action !== 'skip'),
@@ -178,6 +193,7 @@ export class ImportOrchestrator {
 			variableRequest,
 			variablePlan,
 			tagPlan,
+			removalPlan,
 			missingNodeTypes,
 			missingNodeTypeMode: options.missingNodeTypeMode,
 		});
@@ -191,6 +207,7 @@ export class ImportOrchestrator {
 			dataTablePlan,
 			variablePlan,
 			tagPlan,
+			removalPlan,
 			missingNodeTypes,
 			blockingIssues,
 		};
@@ -259,10 +276,15 @@ export class ImportOrchestrator {
 			}),
 		);
 
+		// Removal goes last: the package's own workflows are in place first, so a failure earlier
+		// in the apply leaves the target with more than the package asked for rather than less.
+		const removedWorkflows = await this.workflowRemover.apply(context, plan.removalPlan);
+
 		return {
 			workflowOutcomes: outcomes.map((outcome) =>
 				withBlockedFromPublish(outcome, blockedFromPublish.get(outcome.sourceWorkflowId)),
 			),
+			removedWorkflows,
 			folderSummaries,
 			bindings,
 			credentialResult,
@@ -282,6 +304,7 @@ export class ImportOrchestrator {
 		variableRequest,
 		variablePlan,
 		tagPlan,
+		removalPlan,
 		missingNodeTypes,
 		missingNodeTypeMode,
 	}: {
@@ -293,6 +316,7 @@ export class ImportOrchestrator {
 		variableRequest: VariableImportRequest;
 		variablePlan: VariableImportPlan;
 		tagPlan: TagImportPlan;
+		removalPlan: WorkflowRemovalPlan;
 		missingNodeTypes: MissingNodeTypeRequirement[];
 		missingNodeTypeMode: MissingNodeTypeMode;
 	}): BlockingIssue[] {
@@ -308,6 +332,9 @@ export class ImportOrchestrator {
 			),
 			...folderPlan.conflicts.map(
 				(conflict): BlockingIssue => ({ type: 'folder-conflict', ...conflict }),
+			),
+			...removalPlan.failures.map(
+				(failure): BlockingIssue => ({ type: 'workflow-removal-forbidden', ...failure }),
 			),
 			...dataTablePlan.failures.map(
 				(failure): BlockingIssue => ({ type: 'data-table-unresolved', ...failure }),

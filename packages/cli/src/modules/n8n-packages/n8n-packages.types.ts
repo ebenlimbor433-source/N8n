@@ -43,11 +43,37 @@ export const WorkflowIdPolicy = {
 	Source: 'source',
 } as const;
 
+export const ProjectConflictPolicy = {
+	/** Reuses a matched project (by id) as-is — its name, description, icon and tags stay untouched — and merges the package's contents into it. */
+	Merge: 'merge',
+	/** Fails the import if any package project already exists on this instance. */
+	Fail: 'fail',
+	/**
+	 * Replaces a matched project's own details with the package's, then merges the package's contents
+	 * into it. Only the details the package carries are written — a detail the package omits (an
+	 * unset description or icon, or a field a package predating it never had) is left as it is.
+	 */
+	Overwrite: 'overwrite',
+} as const;
+
 export const FolderConflictPolicy = {
 	/** Reuses an already-imported folder (matched by id) as-is and merges the package's children into it; otherwise creates it. */
 	Merge: 'merge',
 	/** Fails the import if any package folder already exists in the target project. */
 	Fail: 'fail',
+	/**
+	 * Like `merge` for the folders themselves, but makes the package authoritative for the
+	 * project scopes it defines: a workflow at the project root or in a package folder that the
+	 * package does not contain is removed, per `overwriteDeletionPolicy`. Project packages only.
+	 */
+	Overwrite: 'overwrite',
+} as const;
+
+export const OverwriteDeletionPolicy = {
+	/** Archives the workflow, keeping it (and its executions) recoverable. */
+	Archive: 'archive',
+	/** Archives the workflow to unpublish it, then deletes it along with its execution history. */
+	HardDelete: 'hard-delete',
 } as const;
 
 export const MissingNodeTypeMode = {
@@ -123,7 +149,13 @@ export type WorkflowConflictPolicy =
 
 export type WorkflowIdPolicy = (typeof WorkflowIdPolicy)[keyof typeof WorkflowIdPolicy];
 
+export type ProjectConflictPolicy =
+	(typeof ProjectConflictPolicy)[keyof typeof ProjectConflictPolicy];
+
 export type FolderConflictPolicy = (typeof FolderConflictPolicy)[keyof typeof FolderConflictPolicy];
+
+export type OverwriteDeletionPolicy =
+	(typeof OverwriteDeletionPolicy)[keyof typeof OverwriteDeletionPolicy];
 
 export type MissingNodeTypeMode = (typeof MissingNodeTypeMode)[keyof typeof MissingNodeTypeMode];
 
@@ -166,6 +198,7 @@ export type ImportPackageRequest = {
 	apiKeyScopes?: string[];
 } & ImportCredentialProperties &
 	ImportWorkflowProperties &
+	ImportProjectProperties &
 	ImportFolderProperties &
 	ImportDataTableProperties &
 	ImportVariableProperties &
@@ -183,8 +216,41 @@ export type ImportWorkflowProperties = {
 	missingNodeTypeMode: MissingNodeTypeMode;
 };
 
-export type ImportFolderProperties = {
+/** Only project packages define projects; a workflow package imports into an existing project. */
+export type ImportProjectProperties = {
+	projectConflictPolicy: ProjectConflictPolicy;
+};
+
+/** Folder options once the dispatcher has settled what the caller left to the project policy. */
+export type ResolvedImportFolderProperties = ImportFolderProperties & {
 	folderConflictPolicy: FolderConflictPolicy;
+};
+
+/** An import request every importer can read without re-deriving what the caller omitted. */
+export type ResolvedImportPackageRequest = ImportPackageRequest & ResolvedImportFolderProperties;
+
+/**
+ * The folder policy the import runs under: what the caller asked for, or the project policy they
+ * already stated. A workflow package defines no projects, so its project policy is meaningless and
+ * folder handling falls back to `merge`.
+ */
+export function resolveFolderConflictPolicy(
+	request: ImportProjectProperties & ImportFolderProperties,
+	packageShape: 'project' | 'workflow',
+): FolderConflictPolicy {
+	if (request.folderConflictPolicy !== undefined) return request.folderConflictPolicy;
+	return packageShape === 'project' ? request.projectConflictPolicy : FolderConflictPolicy.Merge;
+}
+
+export type ImportFolderProperties = {
+	/**
+	 * Omitted means "same as `projectConflictPolicy`" — the two express one intent at two levels, so
+	 * the caller states it once. {@link resolveFolderConflictPolicy} settles it before any importer
+	 * runs, which is why everything downstream sees a concrete value.
+	 */
+	folderConflictPolicy?: FolderConflictPolicy;
+	/** How `folderConflictPolicy=overwrite` removes a workflow the package does not contain. */
+	overwriteDeletionPolicy: OverwriteDeletionPolicy;
 };
 
 export type ImportDataTableProperties = {
@@ -309,11 +375,25 @@ export interface ImportedFolderSummary {
 	status: 'created' | 'skipped';
 }
 
+/**
+ * A workflow the target had that the package does not, removed under
+ * `folderConflictPolicy=overwrite`. `deletion` reports what actually happened rather than what was
+ * asked for: a `hard-delete` whose row could not be dropped yet is left `archived`.
+ */
+export interface RemovedWorkflowSummary {
+	workflowId: string;
+	name: string;
+	projectId: string;
+	parentFolderId: string | null;
+	deletion: 'archived' | 'deleted';
+}
+
 export interface ImportedProjectSummary {
 	sourceProjectId: string;
 	localId: string;
+	/** The project's name on the target — the package's under `overwrite`, the existing one under `merge`. */
 	name: string;
-	status: 'created' | 'updated';
+	status: 'created' | 'updated' | 'skipped';
 }
 
 /**
@@ -336,7 +416,9 @@ export type BlockingIssue =
 			actualType?: string;
 			usedByWorkflows: string[];
 	  }
+	| ({ type: 'project-conflict' } & ProjectConflict)
 	| ({ type: 'folder-conflict' } & FolderConflict)
+	| ({ type: 'workflow-removal-forbidden' } & WorkflowRemovalFailure)
 	| ({ type: 'data-table-unresolved' } & DataTableResolutionFailure)
 	| ({ type: 'tag-unresolved' } & TagResolutionFailure)
 	| ({ type: 'variable-unresolved' } & VariableResolutionFailure)
@@ -348,6 +430,23 @@ export type BlockingIssue =
 			typeVersion: number;
 			usedByWorkflows: string[];
 	  };
+
+/**
+ * A workflow `folderConflictPolicy=overwrite` would archive that the caller may not archive.
+ * Blocking rather than skipped: a partial reconciliation leaves the target matching neither
+ * the package nor its previous state.
+ */
+export interface WorkflowRemovalFailure {
+	workflowId: string;
+	name: string;
+	projectId: string;
+}
+
+export interface ProjectConflict {
+	kind: 'fail-policy';
+	sourceProjectId: string;
+	name: string;
+}
 
 export interface FolderConflict {
 	kind: 'parent-mismatch' | 'id-in-other-project' | 'fail-policy';
@@ -425,6 +524,8 @@ export interface ImportTagSummary {
 export interface ImportResult {
 	package: ImportPackageSummary;
 	workflows: ImportedWorkflowSummary[];
+	/** Workflows the package did not contain, archived under `folderConflictPolicy=overwrite`. */
+	removedWorkflows: RemovedWorkflowSummary[];
 	folders: ImportedFolderSummary[];
 	projects: ImportedProjectSummary[];
 	bindings: SerializedBindings;
