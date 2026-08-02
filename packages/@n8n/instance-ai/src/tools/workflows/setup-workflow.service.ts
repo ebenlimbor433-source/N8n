@@ -32,6 +32,9 @@ import type { InstanceAiContext } from '../../types';
 
 // ── Credential cache ────────────────────────────────────────────────────────
 
+/** Result of a credential connection test; `skipped` means "couldn't be verified either way". */
+type CredentialTestOutcome = { success: boolean; message?: string; skipped?: boolean };
+
 /** Cache for deduplicating credential fetches across nodes with the same types. */
 export interface CredentialCache {
 	/** Credential list promises, keyed by `${workflowId ?? ''}|${credentialType}` —
@@ -40,7 +43,7 @@ export interface CredentialCache {
 	/** Testability check promises, keyed by credential type (workflow-independent). */
 	testability: Map<string, Promise<boolean>>;
 	/** Credential test result promises, keyed by credential ID (workflow-independent). */
-	tests: Map<string, Promise<{ success: boolean; message?: string }>>;
+	tests: Map<string, Promise<CredentialTestOutcome>>;
 }
 
 export function createCredentialCache(): CredentialCache {
@@ -456,7 +459,7 @@ async function resolveCredentialState(
 	const canTest = await testabilityPromise;
 	if (!canTest) return { existingCredentials, isAutoApplied };
 
-	let testPromise = cache?.tests.get(credToTest);
+	let testPromise: Promise<CredentialTestOutcome> | undefined = cache?.tests.get(credToTest);
 	if (!testPromise) {
 		testPromise = context.credentialService.test(credToTest).catch((testError) => ({
 			success: false,
@@ -464,7 +467,10 @@ async function resolveCredentialState(
 		}));
 		cache?.tests.set(credToTest, testPromise);
 	}
-	const credentialTestResult = await testPromise;
+	const { skipped, ...credentialTestResult } = await testPromise;
+	// Unverifiable isn't a failure — omit the result so the card reads "untested"
+	// instead of marking a working credential broken.
+	if (skipped) return { existingCredentials, isAutoApplied };
 	return { existingCredentials, isAutoApplied, credentialTestResult };
 }
 
@@ -566,6 +572,7 @@ async function buildRequestForCredentialType(
 	cache: CredentialCache | undefined,
 	workflowId: string | undefined,
 	nodeCtx: NodeSetupContext,
+	credentialHints?: Record<string, boolean>,
 ): Promise<SetupRequest | null> {
 	const nodeCredentials = node.credentials
 		? Object.fromEntries(
@@ -624,6 +631,7 @@ async function buildRequestForCredentialType(
 			),
 		},
 		...(credentialType ? { credentialType } : {}),
+		...(credentialType && credentialHints?.[credentialType] ? { isResolvable: true } : {}),
 		...(existingCredentials.length > 0 ? { existingCredentials } : {}),
 		isTrigger,
 		...(isTestable ? { isTestable } : {}),
@@ -644,6 +652,7 @@ export async function buildSetupRequests(
 	triggerTestResult?: { status: 'success' | 'error' | 'listening'; error?: string },
 	cache?: CredentialCache,
 	workflowId?: string,
+	credentialHints?: Record<string, boolean>,
 ): Promise<SetupRequest[]> {
 	if (!node.name) return [];
 	if (node.disabled) return [];
@@ -700,6 +709,7 @@ export async function buildSetupRequests(
 			cache,
 			workflowId,
 			nodeCtx,
+			credentialHints,
 		);
 		if (request) requests.push(request);
 	}
@@ -1261,6 +1271,7 @@ export async function analyzeWorkflow(
 	context: InstanceAiContext,
 	workflowId: string,
 	triggerResults?: Record<string, { status: 'success' | 'error' | 'listening'; error?: string }>,
+	credentialHints?: Record<string, boolean>,
 ): Promise<SetupRequest[]> {
 	const workflowJson = await context.workflowService.getAsWorkflowJSON(workflowId);
 
@@ -1273,6 +1284,7 @@ export async function analyzeWorkflow(
 				triggerResults?.[node.name ?? ''],
 				cache,
 				workflowId,
+				credentialHints,
 			);
 		}),
 	);

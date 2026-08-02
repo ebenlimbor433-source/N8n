@@ -147,7 +147,8 @@ import { FolderService } from '@/services/folder.service';
 import { NodeResourceExplorerService } from '@/services/node-resource-explorer.service';
 import { ProjectService } from '@/services/project.service.ee';
 import { RoleService } from '@/services/role.service';
-import { InstanceSettings } from 'n8n-core';
+import { ExecutionContextService, InstanceSettings } from 'n8n-core';
+import { DynamicCredentialsProxy } from '@/credentials/dynamic-credentials-proxy';
 import { TagService } from '@/services/tag.service';
 import { WorkflowFinderService } from '@/workflows/workflow-finder.service';
 import { WorkflowHistoryService } from '@/workflows/workflow-history/workflow-history.service';
@@ -269,6 +270,8 @@ export class InstanceAiAdapterService {
 		private readonly outboundHttp: OutboundHttp,
 		private readonly aiGatewayService: AiGatewayService,
 		private readonly workflowTemplatesService: WorkflowTemplatesService,
+		private readonly executionContextService: ExecutionContextService,
+		private readonly dynamicCredentialsProxy: DynamicCredentialsProxy,
 		private readonly nodeCatalogService?: NodeCatalogService,
 		// Optional: absent only in package/test contexts constructed without DI.
 		// DI (by type, not position) always provides it in a running instance.
@@ -300,6 +303,13 @@ export class InstanceAiAdapterService {
 			/** Host-resolved model for the run — fallback for utility LLM calls
 			 *  (simulation fixtures, destructiveness classification). */
 			modelId?: ModelConfig;
+			/** n8n-auth cookie for the acting user, captured at the HTTP entry point.
+			 *  Threaded into executions/credential tests so end-user (dynamic)
+			 *  credentials can resolve this user's own connection. Undefined for
+			 *  runs with no live request in scope (e.g. suspended-run restoration
+			 *  after a restart) — dynamic resolution is then skipped gracefully,
+			 *  the same way it is for an editor run with no session. */
+			n8nAuthCookie?: string;
 		},
 	): InstanceAiContext {
 		const {
@@ -311,6 +321,7 @@ export class InstanceAiAdapterService {
 			agentId,
 			configEvalsEnabled,
 			modelId,
+			n8nAuthCookie,
 		} = options ?? {};
 
 		// Record gateway availability once per context. Fire-and-forget: the
@@ -324,8 +335,13 @@ export class InstanceAiAdapterService {
 			projectId,
 			modelId,
 			workflowService: this.createWorkflowAdapter(user, threadId, projectId),
-			executionService: this.createExecutionAdapter(user, pushRef, threadId),
-			credentialService: this.createCredentialAdapter(user, projectId, credentialIdAllowlist),
+			executionService: this.createExecutionAdapter(user, pushRef, threadId, n8nAuthCookie),
+			credentialService: this.createCredentialAdapter(
+				user,
+				projectId,
+				credentialIdAllowlist,
+				n8nAuthCookie,
+			),
 			nodeService: this.createNodeAdapter(user),
 			dataTableService: this.createDataTableAdapter(user, projectId),
 			...(configEvalsEnabled && this.evaluationConfigService
@@ -1028,6 +1044,7 @@ export class InstanceAiAdapterService {
 		user: User,
 		pushRef?: string,
 		threadId?: string,
+		n8nAuthCookie?: string,
 	): InstanceAiExecutionService {
 		const {
 			workflowFinderService,
@@ -1040,6 +1057,7 @@ export class InstanceAiAdapterService {
 			telemetry,
 			logger,
 			globalConfig,
+			executionContextService,
 		} = this;
 		const assertNotReadOnly = () => this.assertInstanceNotReadOnly('executions');
 
@@ -1269,6 +1287,14 @@ export class InstanceAiAdapterService {
 				};
 
 				try {
+					// Identify the acting user so end-user credentials resolve to their own
+					// connection; without it, nodes fall back to placeholder data. Not gated on
+					// `executionMode` — this is always an editor-initiated run, and the trigger
+					// modes above are set to force-save, not by a real inbound request.
+					const runnerContext =
+						await executionContextService.buildManualExecutionContext(n8nAuthCookie);
+					runData.encryptedRunnerIdentity = runnerContext?.credentials;
+
 					const executionId = await workflowRunner.run(runData);
 					const pruneVerificationPins = async (executedNodeNames?: string[]) => {
 						try {
@@ -1467,8 +1493,15 @@ export class InstanceAiAdapterService {
 		user: User,
 		boundProjectId?: string,
 		credentialIdAllowlist?: string[],
+		n8nAuthCookie?: string,
 	): InstanceAiCredentialService {
-		const { credentialsService, credentialsFinderService, loadNodesAndCredentials } = this;
+		const {
+			credentialsService,
+			credentialsFinderService,
+			loadNodesAndCredentials,
+			executionContextService,
+			dynamicCredentialsProxy,
+		} = this;
 		const getGatewayConfig = async () => await this.getGatewayConfigOrNull();
 
 		const adapter: InstanceAiCredentialService = {
@@ -1482,7 +1515,14 @@ export class InstanceAiAdapterService {
 						projectId: boundProjectId,
 					});
 					const filtered = options?.type ? scoped.filter((c) => c.type === options.type) : scoped;
-					return filtered.map((c): CredentialSummary => ({ id: c.id, name: c.name, type: c.type }));
+					return filtered.map(
+						(c): CredentialSummary => ({
+							id: c.id,
+							name: c.name,
+							type: c.type,
+							isResolvable: c.isResolvable,
+						}),
+					);
 				}
 
 				// Unbound runs (temporary-workflow archiving, the only caller without a
@@ -1504,6 +1544,7 @@ export class InstanceAiAdapterService {
 							id: c.id,
 							name: c.name,
 							type: c.type,
+							isResolvable: c.isResolvable,
 						}),
 					);
 				}
@@ -1520,6 +1561,7 @@ export class InstanceAiAdapterService {
 						id: c.id,
 						name: c.name,
 						type: c.type,
+						isResolvable: c.isResolvable,
 					}),
 				);
 			},
@@ -1530,6 +1572,7 @@ export class InstanceAiAdapterService {
 					id: credential.id,
 					name: credential.name,
 					type: credential.type,
+					isResolvable: credential.isResolvable,
 				} satisfies CredentialDetail;
 			},
 
@@ -1550,11 +1593,55 @@ export class InstanceAiAdapterService {
 					throw new Error(`Credential ${credentialId} not found or not accessible`);
 				}
 
+				let data = await credentialsService.decrypt(credential, true);
+
+				// The real connection lives in a per-user resolver entry, not on the stored
+				// entity, so testing the raw decrypted data always reports a false failure.
+				if (credential.isResolvable) {
+					const executionContext =
+						await executionContextService.buildManualExecutionContext(n8nAuthCookie);
+
+					// Without an identity, resolution can only fail — and that would be reported
+					// as a broken credential. Report "not verifiable" instead, mirroring
+					// credentials-helper.ts, which skips resolution rather than failing.
+					if (!executionContext) {
+						return {
+							success: false,
+							skipped: true,
+							message:
+								'Could not verify this end-user credential: no signed-in user is available for this run to resolve it against.',
+						};
+					}
+
+					try {
+						const resolveResult = await dynamicCredentialsProxy.resolveIfNeeded(
+							{
+								id: credential.id,
+								name: credential.name,
+								type: credential.type,
+								isResolvable: credential.isResolvable,
+								resolverId: credential.resolverId ?? undefined,
+							},
+							data,
+							executionContext,
+							// No workflow in scope, so a workflow-level `credentialResolverId`
+							// override can't apply; the credential's own or system resolver is used.
+							undefined,
+						);
+						data = resolveResult.data;
+					} catch (error) {
+						return {
+							success: false,
+							message: error instanceof Error ? error.message : String(error),
+						};
+					}
+				}
+
 				const credentialsToTest: ICredentialsDecrypted = {
 					id: credential.id,
 					name: credential.name,
 					type: credential.type,
-					data: await credentialsService.decrypt(credential, true),
+					data,
 				};
 
 				const result = await credentialsService.test(user.id, credentialsToTest);

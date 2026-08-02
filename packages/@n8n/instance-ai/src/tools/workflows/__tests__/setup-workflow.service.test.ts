@@ -142,6 +142,30 @@ describe('buildSetupRequests', () => {
 		expect(result[0].existingCredentials).toEqual([{ id: 'cred-1', name: 'My Slack' }]);
 	});
 
+	it('sets isResolvable when the credential type matches a credentialHints entry', async () => {
+		(context.credentialService.list as Mock).mockResolvedValue([]);
+
+		const node = makeNode();
+		const result = await buildSetupRequests(context, node, undefined, undefined, undefined, {
+			slackApi: true,
+		});
+
+		expect(result).toHaveLength(1);
+		expect(result[0].isResolvable).toBe(true);
+	});
+
+	it('omits isResolvable when credentialHints does not mention the credential type', async () => {
+		(context.credentialService.list as Mock).mockResolvedValue([]);
+
+		const node = makeNode();
+		const result = await buildSetupRequests(context, node, undefined, undefined, undefined, {
+			notionApi: true,
+		});
+
+		expect(result).toHaveLength(1);
+		expect(result[0]).not.toHaveProperty('isResolvable');
+	});
+
 	it('falls back to node description credentials when getNodeCredentialTypes returns empty', async () => {
 		// Simulate production: getNodeCredentialTypes is available but returns []
 		// (e.g. node lookup miss in the adapter). The fallback should still detect
@@ -293,6 +317,26 @@ describe('buildSetupRequests', () => {
 		const result = await buildSetupRequests(context, node);
 
 		expect(result[0].needsAction).toBe(false);
+	});
+
+	it('treats an unverifiable test as unknown, not a failure', async () => {
+		(context.credentialService.list as Mock).mockResolvedValue([
+			{ id: 'cred-1', name: 'My Drive', updatedAt: '2025-01-01T00:00:00.000Z' },
+		]);
+		// Can't be checked either way, so it must not be reported broken.
+		(context.credentialService.test as Mock).mockResolvedValue({
+			success: false,
+			skipped: true,
+			message: 'Could not verify this end-user credential',
+		});
+
+		const node = makeNode({
+			credentials: { slackApi: { id: 'cred-1', name: 'My Drive' } },
+		});
+		const result = await buildSetupRequests(context, node);
+
+		expect(result[0]?.credentialTestResult).toBeUndefined();
+		expect(result[0]?.needsAction).toBe(false);
 	});
 
 	it('keeps AI Gateway-managed credentials complete without testing them', async () => {
@@ -740,6 +784,21 @@ describe('analyzeWorkflow', () => {
 		const result = await analyzeWorkflow(context, 'wf-1');
 		expect(result).toHaveLength(1);
 		expect(result[0].credentialType).toBe('slackApi');
+	});
+
+	it('threads credentialHints through to mark a credential type isResolvable', async () => {
+		(context.workflowService.getAsWorkflowJSON as Mock).mockResolvedValue(
+			makeWorkflowJSON([makeNode()]),
+		);
+		(context.nodeService.getDescription as Mock).mockResolvedValue({
+			group: [],
+			credentials: [{ name: 'slackApi' }],
+		});
+		(context.credentialService.list as Mock).mockResolvedValue([]);
+
+		const result = await analyzeWorkflow(context, 'wf-1', undefined, { slackApi: true });
+		expect(result).toHaveLength(1);
+		expect(result[0].isResolvable).toBe(true);
 	});
 
 	it('hides credential-only requests whose credential is already set and tests OK', async () => {

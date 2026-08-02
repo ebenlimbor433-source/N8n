@@ -504,6 +504,14 @@ export class InstanceAiService {
 	/** Tracks the iframe pushRef per thread for live execution push events. */
 	private readonly threadPushRef = new Map<string, string>();
 
+	/**
+	 * Latest n8n-auth cookie per *user*, so end-user credentials resolve to that user's
+	 * own connection. Keyed by user, not thread, so every request refreshes it (a revoked
+	 * token can't linger) and a run rebuilt on another main still finds an identity.
+	 * Best-effort — callers must treat a miss as "no identity available".
+	 */
+	private readonly userN8nAuthCookie = new Map<string, string>();
+
 	/** Counts plan-review confirmations per thread, to tell the first plan apart from later revisions. */
 	private readonly planRequestsByThread = new Map<string, number>();
 
@@ -1024,6 +1032,7 @@ export class InstanceAiService {
 		context?: InstanceAiHandoffContext,
 		timeZone?: string,
 		pushRef?: string,
+		n8nAuthCookie?: string,
 	): string {
 		this.liveness.clearThreadState(threadId);
 		const { runId, abortController, messageGroupId } = this.runState.startRun({
@@ -1041,6 +1050,8 @@ export class InstanceAiService {
 		if (pushRef !== undefined) {
 			this.threadPushRef.set(threadId, pushRef);
 		}
+
+		this.rememberUserAuthCookie(user.id, n8nAuthCookie);
 
 		this.startExecuteRun(
 			user,
@@ -1509,6 +1520,7 @@ export class InstanceAiService {
 		this.domainAccessTrackersByThread.delete(threadId);
 		this.evalCredentialAllowlists.clearThread(threadId);
 		this.threadPushRef.delete(threadId);
+		// Not userN8nAuthCookie: it's keyed by user, and their other threads still need it.
 		this.planRequestsByThread.delete(threadId);
 		this.memoryTaskRegistry.clearThread(threadId);
 		this.tracing.deleteTraceContextsForThread(threadId);
@@ -2101,6 +2113,7 @@ export class InstanceAiService {
 			credentialIdAllowlist: this.evalCredentialAllowlists.get(threadId),
 			configEvalsEnabled,
 			modelId,
+			n8nAuthCookie: this.userN8nAuthCookie.get(user.id),
 		});
 
 		// Merge both local gateway and direct browser-use into a single
@@ -4318,8 +4331,12 @@ export class InstanceAiService {
 		requestingUserId: string,
 		requestId: string,
 		request: InstanceAiConfirmRequest,
+		n8nAuthCookie?: string,
 	): Promise<InstanceAiConfirmResponse | null> {
 		const data = toConfirmationData(request);
+		// Confirming can rebuild the run on a main that never handled the original chat
+		// request, so refresh the identity before any of those paths build a context.
+		this.rememberUserAuthCookie(requestingUserId, n8nAuthCookie);
 		const freshUser = await this.revalidateActiveUser(requestingUserId);
 		if (!freshUser) {
 			this.runState.rejectPendingConfirmation(requestId);
@@ -4594,15 +4611,28 @@ export class InstanceAiService {
 		};
 	}
 
+	/**
+	 * Call from every entry point that can start or resume a run — refreshing on each
+	 * request is what keeps a revoked or rotated token from being replayed.
+	 */
+	private rememberUserAuthCookie(userId: string, n8nAuthCookie: string | undefined): void {
+		if (n8nAuthCookie === undefined) return;
+		this.userN8nAuthCookie.set(userId, n8nAuthCookie);
+	}
+
 	private async revalidateActiveUser(userId: string): Promise<User | null> {
 		try {
 			const user = await this.userRepository.findOne({
 				where: { id: userId },
 				relations: ['role'],
 			});
-			if (!user || user.disabled) return null;
+			if (!user || user.disabled) {
+				this.userN8nAuthCookie.delete(userId);
+				return null;
+			}
 			const hasInstanceAiMessageScope =
 				user.role?.scopes?.some((scope) => scope.slug === 'instanceAi:message') ?? false;
+			if (!hasInstanceAiMessageScope) this.userN8nAuthCookie.delete(userId);
 			return hasInstanceAiMessageScope ? user : null;
 		} catch (error: unknown) {
 			this.logger.warn('Failed to revalidate user', {
